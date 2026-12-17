@@ -15,7 +15,8 @@ func TestUnitFits(t *testing.T) {
 		want        bool
 	}{
 		{"kg", "kg", true}, {"bird", "birds", true}, {"tray", "trays", true}, {"piece", "pieces", true},
-		{"kg", "birds", false}, {"piece", "kg", false}, {"tray", "pieces", false},
+		{"kg", "birds", false}, {"piece", "kg", false}, {"kg", "trays", false}, {"tray", "kg", false},
+		{"piece", "trays", true}, {"tray", "pieces", true}, {"bird", "trays", false},
 	}
 	for _, tt := range tests {
 		if got := unitFits(tt.item, tt.stock); got != tt.want {
@@ -44,6 +45,14 @@ func TestLinkValidate(t *testing.T) {
 		{"yield negative", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(-5)}, "kg", true},
 		{"yield over 100", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(101)}, "kg", true},
 		{"yield exactly 100", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(100)}, "kg", false},
+		{"piece item from trays", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(30)}, "piece", false},
+		{"piece item from trays, no factor", linkIn{Name: "Egg", Unit: "trays"}, "piece", false},
+		{"tray item from pieces", linkIn{Name: "Egg", Unit: "pieces"}, "tray", false},
+		{"kg item from trays", linkIn{Name: "Egg", Unit: "trays"}, "kg", true},
+		{"units 0", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(0)}, "piece", true},
+		{"units negative", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(-30)}, "piece", true},
+		{"units rounds to 0", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(0.0001)}, "piece", true},
+		{"yield 65 with units 1", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(65), UnitsPerStockUnit: fp(1)}, "kg", false},
 		{"yield with decimals", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(62.5)}, "kg", false},
 	}
 	for _, tt := range tests {
@@ -78,5 +87,29 @@ func TestOptLink(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"stock_link":{"colour":"red"}}`), &p); err == nil {
 		t.Fatal("unknown field inside stock_link must be rejected")
+	}
+}
+
+func TestDefaultUnitsPer(t *testing.T) {
+	if got := defaultUnitsPer("piece", "trays"); got != 30 {
+		t.Errorf("piece from trays: %v", got)
+	}
+	if got := defaultUnitsPer("tray", "pieces"); got < 0.03333 || got > 0.03334 {
+		t.Errorf("tray from pieces: %v", got)
+	}
+	if got := defaultUnitsPer("kg", "kg"); got != 1 {
+		t.Errorf("kg: %v", got)
+	}
+}
+
+func TestCleanUnitsPer(t *testing.T) {
+	if v, msg := cleanUnitsPer(fp(30.12349)); msg != "" || v != 30.123 {
+		t.Errorf("%v %q", v, msg)
+	}
+	if _, msg := cleanUnitsPer(fp(0)); msg != "units_per_stock_unit must be more than 0" {
+		t.Errorf("zero: %q", msg)
+	}
+	if _, msg := cleanUnitsPer(nil); msg != "" {
+		t.Errorf("nil: %q", msg)
 	}
 }

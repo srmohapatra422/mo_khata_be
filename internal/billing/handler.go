@@ -238,11 +238,11 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 		// The line's own unit wins; without one, the price item's unit is used.
 		unit := strings.TrimSpace(l.Unit)
 		var linkName, linkUnit *string
-		yield := 100.0
+		yield, unitsPer := 100.0, 1.0
 		if l.ItemID != nil {
 			var itemUnit string
-			err := tx.QueryRow(ctx, `select unit, stock_name, stock_unit, yield_percent::float8 from items where id = $1 and shop_id = $2`,
-				*l.ItemID, m.ShopID).Scan(&itemUnit, &linkName, &linkUnit, &yield)
+			err := tx.QueryRow(ctx, `select unit, stock_name, stock_unit, yield_percent::float8, units_per_stock_unit::float8 from items where id = $1 and shop_id = $2`,
+				*l.ItemID, m.ShopID).Scan(&itemUnit, &linkName, &linkUnit, &yield, &unitsPer)
 			if err == nil {
 				if unit == "" {
 					unit = itemUnit
@@ -270,9 +270,13 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 		if linkName != nil && linkUnit != nil {
 			stockName, stockUnit = *linkName, *linkUnit
 			if yield > 0 && yield < 100 {
-				stockQty = l.Qty * 100 / yield
-				saleNote = fmt.Sprintf("sold %s %s at %s%% yield", trimFloat(l.Qty), l.Name, trimFloat(yield))
+				stockQty = stockQty * 100 / yield
 			}
+			if unitsPer > 0 && unitsPer != 1 {
+				stockQty /= unitsPer
+			}
+			stockQty = math.Round(stockQty*10000) / 10000
+			saleNote = linkNote(l.Qty, l.Name, unit, yield, stockQty, stockUnit, unitsPer)
 		}
 		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, stockName, stockUnit, stockQty, saleNote); err != nil {
 			httpx.Fail(w, err)
@@ -324,4 +328,20 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 		ID: in.ID, Total: total, PointsDiscount: discount, Payable: payable,
 		PointsEarned: earned, PointsBalance: balance,
 	})
+}
+
+// linkNote is the stock-history note for a sale taken from a linked stock item, "" when 1 unit = 1 unit.
+// Example: "sold 15 Brown egg (piece) = 0.5 tray".
+func linkNote(qty float64, name, unit string, yield, stockQty float64, stockUnit string, unitsPer float64) string {
+	yieldPart := ""
+	if yield > 0 && yield < 100 {
+		yieldPart = fmt.Sprintf(" at %s%% yield", trimFloat(yield))
+	}
+	if unitsPer == 1 {
+		if yieldPart == "" {
+			return ""
+		}
+		return fmt.Sprintf("sold %s %s%s", trimFloat(qty), name, yieldPart)
+	}
+	return fmt.Sprintf("sold %s %s (%s) = %s %s%s", trimFloat(qty), name, unit, trimFloat(stockQty), strings.TrimSuffix(stockUnit, "s"), yieldPart)
 }

@@ -380,3 +380,132 @@ func TestIntegration_SellDressedFromWholeChicken(t *testing.T) {
 		}
 	})
 }
+
+// Eggs are bought in trays and sold by the piece or by the tray: units_per_stock_unit converts.
+func TestIntegration_SellEggsByPieceFromTrays(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var shop, loc, eggStock uuid.UUID
+	must(pool.QueryRow(ctx, `insert into shops (name) values ('ZZ egg-units test') returning id`).Scan(&shop))
+	defer cleanupShop(ctx, pool, shop)
+	must(pool.QueryRow(ctx, `insert into locations (shop_id, name, type) values ($1, 'Shop', 'shop') returning id`, shop).Scan(&loc))
+	must(pool.QueryRow(ctx, `insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
+		values ($1, $2, 'Egg', 'egg', 'trays', 10) returning id`, shop, loc).Scan(&eggStock))
+
+	user := uuid.New()
+	member := auth.Member{ShopID: shop, Role: "owner"}
+	ctxFor := func(r *http.Request) *http.Request {
+		return r.WithContext(auth.WithMember(auth.WithUser(r.Context(), user), member))
+	}
+	ph := pricing.Handler{DB: pool}
+	create := func(body string) (int, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ph.CreateItem(rec, ctxFor(httptest.NewRequest(http.MethodPost, "/v1/prices/items", strings.NewReader(body))))
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	mk := func(name, unit, link string) (uuid.UUID, map[string]any) {
+		code, out := create(fmt.Sprintf(`{"category_name":"eggs","name":%q,"unit":%q,"price":10,"stock_link":%s}`, name, unit, link))
+		if code != 201 {
+			t.Fatalf("create %s: %d %v", name, code, out)
+		}
+		id, _ := uuid.Parse(out["id"].(string))
+		return id, out["stock_link"].(map[string]any)
+	}
+	brown, bl := mk("Brown egg", "piece", fmt.Sprintf(`{"stock_item_id":%q,"units_per_stock_unit":30}`, eggStock))
+	if bl["units_per_stock_unit"] != 30.0 || bl["unit"] != "trays" || bl["yield_percent"] != 100.0 {
+		t.Fatalf("stock_link: %v", bl)
+	}
+	white, wl := mk("White egg", "piece", fmt.Sprintf(`{"stock_item_id":%q}`, eggStock)) // default 30
+	if wl["units_per_stock_unit"] != 30.0 {
+		t.Fatalf("default for piece from trays: %v", wl)
+	}
+	tray, tl := mk("Egg tray", "tray", fmt.Sprintf(`{"stock_item_id":%q}`, eggStock))
+	if tl["units_per_stock_unit"] != 1.0 {
+		t.Fatalf("tray from trays: %v", tl)
+	}
+
+	qty := func() float64 {
+		var q float64
+		must(pool.QueryRow(ctx, `select quantity::float8 from stock_items where id = $1`, eggStock).Scan(&q))
+		return q
+	}
+	near := func(want float64) {
+		t.Helper()
+		if d := qty() - want; d < -0.0001 || d > 0.0001 {
+			t.Fatalf("stock %v, want %v", qty(), want)
+		}
+	}
+	h := Handler{DB: pool}
+	sell := func(id uuid.UUID, item uuid.UUID, name, unit string, q float64) {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%q,"location_id":%q,"payment_mode":"cash","lines":[{"item_id":%q,"name":%q,"qty":%v,"rate":10,"unit":%q}]}`,
+			id, loc, item, name, q, unit)
+		rec := httptest.NewRecorder()
+		h.Create(rec, ctxFor(httptest.NewRequest(http.MethodPost, "/v1/bills", strings.NewReader(body))))
+		if rec.Code != 201 && rec.Code != 200 {
+			t.Fatalf("bill: %d %s", rec.Code, rec.Body)
+		}
+	}
+
+	billID := uuid.New()
+	sell(billID, brown, "Brown egg", "piece", 15)
+	near(9.5)
+	sell(billID, brown, "Brown egg", "piece", 15) // retry: same bill id
+	near(9.5)
+	sell(uuid.New(), white, "White egg", "piece", 30)
+	near(8.5)
+	sell(uuid.New(), tray, "Egg tray", "tray", 1)
+	near(7.5)
+
+	var note string
+	must(pool.QueryRow(ctx, `select note from stock_movements where stock_item_id=$1 and kind='sale' and ref_id=$2`, eggStock, billID).Scan(&note))
+	if note != "sold 15 Brown egg (piece) = 0.5 tray" {
+		t.Fatalf("note: %q", note)
+	}
+
+	t.Run("yield and units together", func(t *testing.T) {
+		code, out := create(fmt.Sprintf(`{"category_name":"eggs","name":"Cracked egg","unit":"piece","price":5,
+			"stock_link":{"stock_item_id":%q,"yield_percent":50,"units_per_stock_unit":30}}`, eggStock))
+		if code != 201 {
+			t.Fatalf("%d %v", code, out)
+		}
+		id, _ := uuid.Parse(out["id"].(string))
+		sell(uuid.New(), id, "Cracked egg", "piece", 15) // 15 / 0.5 / 30 = 1 tray
+		near(6.5)
+	})
+	t.Run("bad factor and bad pairs are refused", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"zero":     fmt.Sprintf(`{"category_name":"eggs","name":"A","unit":"piece","price":5,"stock_link":{"stock_item_id":%q,"units_per_stock_unit":0}}`, eggStock),
+			"negative": fmt.Sprintf(`{"category_name":"eggs","name":"B","unit":"piece","price":5,"stock_link":{"stock_item_id":%q,"units_per_stock_unit":-3}}`, eggStock),
+			"kg item":  fmt.Sprintf(`{"category_name":"eggs","name":"C","unit":"kg","price":5,"stock_link":{"stock_item_id":%q}}`, eggStock),
+		} {
+			if code, out := create(body); code != 400 {
+				t.Fatalf("%s: %d %v", name, code, out)
+			}
+		}
+	})
+	t.Run("GET /v1/prices returns units_per_stock_unit", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		ph.List(rec, ctxFor(httptest.NewRequest(http.MethodGet, "/v1/prices", nil)))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"units_per_stock_unit":30`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+}
