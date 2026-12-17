@@ -831,6 +831,7 @@ Stock units are `kg`, `birds`, `trays` and `pieces`. The app may also send `kilo
 - `search` tolerates typos and spelling variants (`broilar` finds `Broiler`, `anda` finds `Eggs`).
 - `is_low` is true when `reorder_level` is set and `quantity <= reorder_level`.
 - `last_in_rate` is the buying price per unit of the last stock-in, so the form can pre-fill it.
+- `category` is `{id, key, name}` or `null`. `birds_in` is the number of birds counted so far and `avg_bird_kg` the average weight of one bird (kg), both `null` when no bird count was ever given. A price item sold per bird is linked to kg stock with `units_per_stock_unit` = 1 ÷ `avg_bird_kg` (section 9); `POST /v1/prices/auto-link` does it automatically when `avg_bird_kg` is known.
 
 ### `POST /v1/stock/in` — all roles (farm manager: farm location only)
 
@@ -851,10 +852,12 @@ The "Add stock" form and the voice save. Supports `Idempotency-Key`. One transac
 | `items[].unit` | yes | `kg`, `birds`, `trays`, `pieces` |
 | `items[].quantity` | yes | more than 0 |
 | `items[].rate` | **yes** | buying price per unit (per kg, per tray, ...), 0 or more. The add-stock form must ask for it |
+| `items[].category_id` or `items[].category_name` | no | the parent category of the item (Chicken, Fish, Eggs ...). A name is used, or created when new. Kept on the stock row and returned as `category` |
+| `items[].birds` | no | how many birds this quantity is, **only for kg stock** (`100` kg with `birds: 45`). Stock stays in kg: the count is kept for reference and gives the average bird weight |
 
 For each row, a stock item with the same name and unit at that location gets the quantity added and **keeps its first spelling**. Otherwise a new stock item is created.
 Response `200`: `{ "saved": 1, "items": [ ...updated stock items as in GET /v1/stock... ] }`.
-Errors: `400` `location_id is required`, `send between 1 and 100 items`, `item 2: quantity must be more than 0`, `item 1: rate (buying price per unit) is required`, `item 1: unit must be kg, birds, trays or pieces`, `unknown location`. `403` `farm managers can only use the farm location`.
+Errors: `400` `location_id is required`, `send between 1 and 100 items`, `item 2: quantity must be more than 0`, `item 1: rate (buying price per unit) is required`, `item 1: unit must be kg, birds, trays or pieces`, `item 1: birds can only be given for stock kept in kg`, `item 1: birds must be more than 0`, `unknown category`, `unknown location`. `403` `farm managers can only use the farm location`.
 
 ### `PATCH /v1/stock/{id}` — owner
 

@@ -20,6 +20,7 @@ import (
 
 	"mohisab-api/internal/access"
 	"mohisab-api/internal/auth"
+	"mohisab-api/internal/catalog"
 	"mohisab-api/internal/db"
 	"mohisab-api/internal/httpx"
 	"mohisab-api/internal/names"
@@ -64,6 +65,18 @@ type itemOut struct {
 	LastInAt       *time.Time `json:"last_in_at"`
 	LastInQuantity *float64   `json:"last_in_quantity"`
 	LastInRate     *float64   `json:"last_in_rate"` // buying price per unit of the last stock-in
+	// The parent category (Chicken, Fish ...), null when none was given.
+	Category *categoryRef `json:"category"`
+	// Optional bird count: how many birds came in with the kilos that had a count, and the average
+	// weight of one bird in kg. null when the owner never gave a count. Stock itself stays in kg.
+	BirdsIn   *float64 `json:"birds_in"`
+	AvgBirdKg *float64 `json:"avg_bird_kg"`
+}
+
+type categoryRef struct {
+	ID   uuid.UUID `json:"id"`
+	Key  *string   `json:"key"`
+	Name string    `json:"name"`
 }
 
 type row struct {
@@ -76,8 +89,12 @@ func load(ctx context.Context, q db.Querier, shopID uuid.UUID, locs, ids []strin
 	rows, err := q.Query(ctx, `
 		select s.id, s.location_id, s.name, s.name_norm, s.quantity::float8, s.unit, s.reorder_level::float8,
 		       (s.reorder_level is not null and s.quantity <= s.reorder_level),
-		       li.created_at, li.quantity::float8, li.rate::float8
+		       li.created_at, li.quantity::float8, li.rate::float8,
+		       c.id, c.key, c.name,
+		       case when s.bird_count > 0 then s.bird_count::float8 end,
+		       case when s.bird_count > 0 then round(s.bird_kg / s.bird_count, 3)::float8 end
 		from stock_items s
+		left join categories c on c.id = s.category_id
 		left join lateral (
 		    select m.created_at, m.quantity, m.rate from stock_movements m
 		    where m.stock_item_id = s.id and m.kind = 'in' order by m.id desc limit 1) li on true
@@ -93,9 +110,14 @@ func load(ctx context.Context, q db.Querier, shopID uuid.UUID, locs, ids []strin
 	var out []row
 	for rows.Next() {
 		var r row
+		var cid *uuid.UUID
+		var ckey, cname *string
 		if err := rows.Scan(&r.ID, &r.LocationID, &r.Name, &r.norm, &r.Quantity, &r.Unit, &r.ReorderLevel,
-			&r.IsLow, &r.LastInAt, &r.LastInQuantity, &r.LastInRate); err != nil {
+			&r.IsLow, &r.LastInAt, &r.LastInQuantity, &r.LastInRate, &cid, &ckey, &cname, &r.BirdsIn, &r.AvgBirdKg); err != nil {
 			return nil, err
+		}
+		if cid != nil && cname != nil {
+			r.Category = &categoryRef{ID: *cid, Key: ckey, Name: *cname}
 		}
 		out = append(out, r)
 	}
@@ -147,6 +169,11 @@ type inItem struct {
 	Unit     string   `json:"unit"`
 	Quantity float64  `json:"quantity"`
 	Rate     *float64 `json:"rate"`
+	// The parent category (id, or a name that is used or created). Optional.
+	CategoryID   *uuid.UUID `json:"category_id"`
+	CategoryName string     `json:"category_name"`
+	// Optional: how many birds the quantity (kg) is. Only for kg stock. Stock stays in kg.
+	Birds *float64 `json:"birds"`
 }
 
 type inReq struct {
@@ -188,6 +215,18 @@ func (in *inReq) validate() string {
 		if !(it.Quantity > 0) || it.Quantity > maxQuantity {
 			return fmt.Sprintf("item %d: quantity must be more than 0", n)
 		}
+		it.CategoryName = strings.TrimSpace(it.CategoryName)
+		if utf8.RuneCountInString(it.CategoryName) > 80 {
+			return fmt.Sprintf("item %d: category_name is too long", n)
+		}
+		if it.Birds != nil {
+			if u != "kg" {
+				return fmt.Sprintf("item %d: birds can only be given for stock kept in kg", n)
+			}
+			if !(*it.Birds > 0) || *it.Birds > 1_000_000 || math.IsNaN(*it.Birds) {
+				return fmt.Sprintf("item %d: birds must be more than 0", n)
+			}
+		}
 		if it.Rate == nil {
 			return fmt.Sprintf("item %d: rate (buying price per unit) is required", n)
 		}
@@ -207,27 +246,53 @@ func ValidateItems(items []Item) string {
 	return r.validate()
 }
 
+// addOne adds one line to a location: the quantity goes onto the same name and unit (which keeps its first
+// spelling), the optional category and bird count are recorded, and a stock-in movement is written.
+func addOne(ctx context.Context, q db.Querier, shopID, locationID, userID uuid.UUID, source string, it Item) (uuid.UUID, error) {
+	var catID *uuid.UUID
+	if it.CategoryID != nil || it.CategoryName != "" {
+		c, err := catalog.Resolve(ctx, q, shopID, it.CategoryID, it.CategoryName)
+		if errors.Is(err, catalog.ErrUnknownCategory) {
+			return uuid.Nil, httpx.BadRequest("unknown category")
+		}
+		if err != nil {
+			return uuid.Nil, err
+		}
+		catID = &c.ID
+	}
+	birds, birdKg := 0.0, 0.0
+	if it.Birds != nil {
+		birds, birdKg = math.Round(*it.Birds*1000)/1000, it.Quantity
+	}
+	var id uuid.UUID
+	err := q.QueryRow(ctx, `
+		insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity, category_id, bird_kg, bird_count)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		on conflict (shop_id, location_id, name_norm, unit)
+		do update set
+		  quantity = case when stock_items.active then stock_items.quantity + excluded.quantity else excluded.quantity end,
+		  reorder_level = case when stock_items.active then stock_items.reorder_level else null end,
+		  name = case when stock_items.active then stock_items.name else excluded.name end,
+		  category_id = coalesce(excluded.category_id, case when stock_items.active then stock_items.category_id end),
+		  bird_kg = case when stock_items.active then stock_items.bird_kg else 0 end + excluded.bird_kg,
+		  bird_count = case when stock_items.active then stock_items.bird_count else 0 end + excluded.bird_count,
+		  active = true, deleted_at = null, updated_at = now()
+		returning id`,
+		shopID, locationID, it.Name, names.NormalizeName(it.Name), it.Unit, it.Quantity, catID, birdKg, birds).Scan(&id)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	_, err = q.Exec(ctx, `
+		insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, rate, source, created_by)
+		values ($1, $2, $3, 'in', $4, $5, $6, $7)`,
+		shopID, locationID, id, it.Quantity, it.Rate, source, userID)
+	return id, err
+}
+
 // AddItems adds the (validated) items to one location and records a stock-in movement for each.
 func AddItems(ctx context.Context, q db.Querier, shopID, locationID, userID uuid.UUID, source string, items []Item) error {
 	for _, it := range items {
-		var id uuid.UUID
-		if err := q.QueryRow(ctx, `
-			insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
-			values ($1, $2, $3, $4, $5, $6)
-			on conflict (shop_id, location_id, name_norm, unit)
-			do update set
-			  quantity = case when stock_items.active then stock_items.quantity + excluded.quantity else excluded.quantity end,
-			  reorder_level = case when stock_items.active then stock_items.reorder_level else null end,
-			  name = case when stock_items.active then stock_items.name else excluded.name end,
-			  active = true, deleted_at = null, updated_at = now()
-			returning id`,
-			shopID, locationID, it.Name, names.NormalizeName(it.Name), it.Unit, it.Quantity).Scan(&id); err != nil {
-			return err
-		}
-		if _, err := q.Exec(ctx, `
-			insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, rate, source, created_by)
-			values ($1, $2, $3, 'in', $4, $5, $6, $7)`,
-			shopID, locationID, id, it.Quantity, it.Rate, source, userID); err != nil {
+		if _, err := addOne(ctx, q, shopID, locationID, userID, source, it); err != nil {
 			return err
 		}
 	}
@@ -262,26 +327,8 @@ func (h Handler) In(w http.ResponseWriter, r *http.Request) {
 	var ids []string
 	seen := map[uuid.UUID]bool{}
 	for _, it := range in.Items {
-		var id uuid.UUID
-		// An exact match (same name, same unit) is added to and keeps its first spelling.
-		if err := tx.QueryRow(ctx, `
-			insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
-			values ($1, $2, $3, $4, $5, $6)
-			on conflict (shop_id, location_id, name_norm, unit)
-			do update set
-			  quantity = case when stock_items.active then stock_items.quantity + excluded.quantity else excluded.quantity end,
-			  reorder_level = case when stock_items.active then stock_items.reorder_level else null end,
-			  name = case when stock_items.active then stock_items.name else excluded.name end,
-			  active = true, deleted_at = null, updated_at = now()
-			returning id`,
-			m.ShopID, in.LocationID, it.Name, names.NormalizeName(it.Name), it.Unit, it.Quantity).Scan(&id); err != nil {
-			httpx.Fail(w, err)
-			return
-		}
-		if _, err := tx.Exec(ctx, `
-			insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, rate, source, created_by)
-			values ($1, $2, $3, 'in', $4, $5, $6, $7)`,
-			m.ShopID, in.LocationID, id, it.Quantity, it.Rate, in.Source, userID); err != nil {
+		id, err := addOne(ctx, tx, m.ShopID, in.LocationID, userID, in.Source, it)
+		if err != nil {
 			httpx.Fail(w, err)
 			return
 		}

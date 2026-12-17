@@ -58,3 +58,15 @@ func TestGuessLinkAmbiguous(t *testing.T) {
 		t.Errorf("same-kind unit should win, got %+v", got)
 	}
 }
+
+func TestGuessLinkBirdUsesAverageWeight(t *testing.T) {
+	c := cand("Colour bird", "kg")
+	if _, ok := guessLink("Colour bird", "bird", []stockCand{c}); ok {
+		t.Fatal("no bird count given: a bird item must stay unlinked")
+	}
+	c.AvgBirdKg = 100.0 / 45 // 100 kg that is 45 birds
+	got, ok := guessLink("Colour bird", "bird", []stockCand{c})
+	if !ok || *got.Name != "Colour bird" || got.Units != 0.45 {
+		t.Fatalf("got %+v ok=%v, want 0.45 birds per kg", got, ok)
+	}
+}

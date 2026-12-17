@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strings"
 
@@ -27,12 +28,15 @@ var noiseTokens = map[string]bool{
 
 type stockCand struct {
 	Name, Norm, Unit string
+	// AvgBirdKg is the average weight of one bird (kg) when the owner gave bird counts with the stock, else 0.
+	AvgBirdKg float64
 }
 
 // shopStock lists the distinct active stock items of the shop (the same name at two locations counts once).
 func shopStock(ctx context.Context, q db.Querier, shopID uuid.UUID) ([]stockCand, error) {
-	rows, err := q.Query(ctx, `select distinct on (name_norm, unit) name, name_norm, unit
-		from stock_items where shop_id = $1 and active order by name_norm, unit, updated_at desc`, shopID)
+	rows, err := q.Query(ctx, `select (array_agg(name order by updated_at desc))[1], name_norm, unit,
+		       case when sum(bird_count) > 0 then (sum(bird_kg) / sum(bird_count))::float8 else 0 end
+		from stock_items where shop_id = $1 and active group by name_norm, unit order by name_norm, unit`, shopID)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +44,7 @@ func shopStock(ctx context.Context, q db.Querier, shopID uuid.UUID) ([]stockCand
 	var out []stockCand
 	for rows.Next() {
 		var c stockCand
-		if err := rows.Scan(&c.Name, &c.Norm, &c.Unit); err != nil {
+		if err := rows.Scan(&c.Name, &c.Norm, &c.Unit, &c.AvgBirdKg); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -115,8 +119,11 @@ func guessLink(itemName, itemUnit string, cands []stockCand) (linkVals, bool) {
 	bestScore, ambiguous := 0, false
 	for i := range cands {
 		c := cands[i]
-		if !unitFits(itemUnit, c.Unit) || needsExplicitUnits(itemUnit, c.Unit) {
-			continue // a bird from kg stock needs the average bird weight: the owner sets it
+		if !unitFits(itemUnit, c.Unit) {
+			continue
+		}
+		if needsExplicitUnits(itemUnit, c.Unit) && !(c.AvgBirdKg > 0) {
+			continue // a bird from kg stock needs the average bird weight: known from a bird count, or set by the owner
 		}
 		toks := coreTokens(c.Norm)
 		if !subset(toks, itemToks) {
@@ -137,7 +144,11 @@ func guessLink(itemName, itemUnit string, cands []stockCand) (linkVals, bool) {
 		return linkVals{}, false
 	}
 	name, unit := best.Name, best.Unit
-	return linkVals{Name: &name, Unit: &unit, Yield: guessYield(itemName, itemUnit), Units: defaultUnitsPer(itemUnit, unit)}, true
+	units := defaultUnitsPer(itemUnit, unit)
+	if needsExplicitUnits(itemUnit, unit) {
+		units = math.Round(1/best.AvgBirdKg*1e6) / 1e6 // birds per kg
+	}
+	return linkVals{Name: &name, Unit: &unit, Yield: guessYield(itemName, itemUnit), Units: units}, true
 }
 
 func stockUnitKind(itemUnit string) string {
