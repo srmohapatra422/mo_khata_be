@@ -2,8 +2,10 @@ package billing
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +56,9 @@ type billOut struct {
 }
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+// trimFloat prints 1.5 as "1.5" and 2 as "2".
+func trimFloat(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 // POST /v1/bills
 func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
@@ -232,11 +237,16 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 		// The line's own unit wins; without one, the price item's unit is used.
 		unit := strings.TrimSpace(l.Unit)
-		if l.ItemID != nil && unit == "" {
+		var linkName, linkUnit *string
+		yield := 100.0
+		if l.ItemID != nil {
 			var itemUnit string
-			err := tx.QueryRow(ctx, `select unit from items where id = $1 and shop_id = $2`, *l.ItemID, m.ShopID).Scan(&itemUnit)
+			err := tx.QueryRow(ctx, `select unit, stock_name, stock_unit, yield_percent::float8 from items where id = $1 and shop_id = $2`,
+				*l.ItemID, m.ShopID).Scan(&itemUnit, &linkName, &linkUnit, &yield)
 			if err == nil {
-				unit = itemUnit
+				if unit == "" {
+					unit = itemUnit
+				}
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				httpx.Error(w, http.StatusInternalServerError, "database error")
 				return
@@ -253,8 +263,18 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, http.StatusBadRequest, "invalid line: "+l.Name)
 			return
 		}
-		// Take the sold quantity off the matching stock item, if there is one.
-		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, l.Name, stock.UnitFromItemUnit(unit), l.Qty); err != nil {
+		// Take the sold quantity off the stock. A price item linked to a stock item (skinless chicken
+		// sold from whole chicken) uses that stock, and the quantity is divided by the yield:
+		// 1 kg skinless at 65% takes 1 / 0.65 = 1.538 kg of whole chicken. Otherwise the line name decides.
+		stockName, stockUnit, stockQty, saleNote := l.Name, stock.UnitFromItemUnit(unit), l.Qty, ""
+		if linkName != nil && linkUnit != nil {
+			stockName, stockUnit = *linkName, *linkUnit
+			if yield > 0 && yield < 100 {
+				stockQty = l.Qty * 100 / yield
+				saleNote = fmt.Sprintf("sold %s %s at %s%% yield", trimFloat(l.Qty), l.Name, trimFloat(yield))
+			}
+		}
+		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, stockName, stockUnit, stockQty, saleNote); err != nil {
 			httpx.Fail(w, err)
 			return
 		}

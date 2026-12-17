@@ -98,7 +98,7 @@ Access: **public** no token, **token** Bearer token, **any** token + `X-Shop-ID`
 | `GET /v1/categories` | any | categories the shop sells | 9 |
 | `POST /v1/categories` | owner | add custom category | 9 |
 | `GET /v1/prices` | any | items with today and yesterday | 9 |
-| `POST /v1/prices/items`, `PUT /v1/prices`, `POST /v1/prices/keep-yesterday`, `PATCH /v1/prices/items/{id}` | owner, cashier | manage prices | 9 |
+| `POST /v1/prices/items`, `PUT /v1/prices`, `POST /v1/prices/keep-yesterday`, `PATCH /v1/prices/items/{id}` | owner, cashier | manage prices (items can have a `stock_link` to a stock item and a yield) | 9 |
 | `POST /v1/prices/items/bulk`, `DELETE /v1/prices/items/{id}` | owner | ready list, hide item | 9 |
 | `GET /v1/items/match` | any | spelling check | 10 |
 | `GET /v1/stock`, `POST /v1/stock/in` | any (farm manager: farm only) | stock list, add stock | 11 |
@@ -568,7 +568,7 @@ Response `200` (same `id` sent again). It returns the saved bill, and `points_ba
 | `points_earned` | `floor(payable ÷ rupees per point)`. Customers only |
 | `points_balance` | the customer's balance after this bill. `null` for walk-ins and repeated sends |
 
-Stock: for each line, the sold quantity is taken off the stock item with the same name (spelling variants count: `Eggs`, `egg`, `anda`; a name like `Broiler · Boneless` also tries `Broiler`; a small typo is tolerated) at the bill's location, in the same unit when the unit is known. The unit sent on the line wins (`kg`, `bird`→`birds`, `tray`→`trays`, `piece`→`pieces`); without one, the price item's unit is used. It never goes below 0, and a bill is never refused because of stock. A line that matches no stock item changes nothing. The same bill id sent twice reduces stock once. `POST /v1/bills` also accepts `Idempotency-Key`.
+Stock: for each line, the sold quantity is taken off the stock item with the same name (spelling variants count: `Eggs`, `egg`, `anda`; a name like `Broiler · Boneless` also tries `Broiler`; a small typo is tolerated) at the bill's location, in the same unit when the unit is known. The unit sent on the line wins (`kg`, `bird`→`birds`, `tray`→`trays`, `piece`→`pieces`); without one, the price item's unit is used. If the price item has a `stock_link` (section 9), the stock named by the link is used instead, and the quantity is divided by the yield (1 kg skinless at 65% takes about 1.538 kg of whole chicken). It never goes below 0, and a bill is never refused because of stock. A line that matches no stock item changes nothing. The same bill id sent twice reduces stock once. `POST /v1/bills` also accepts `Idempotency-Key`.
 
 `customer_name` (optional, 1 to 80 characters) names the customer only when this bill creates the customer or the customer has no name yet. It never replaces an existing name, and is ignored for a walk-in. Leave it out when the name is not asked.
 
@@ -698,6 +698,23 @@ Request
 Send `category_name` (for example `"Ready to cook"`) instead of `category_id` to use or create a category by name. `price` is required and saved as today's price. Response `201` is the item, in the same shape as in `GET /v1/prices`. When the item is in a standard category, that category is added to the shop's `categories` (see `GET /v1/me`).
 Errors: `400` `category_id or category_name is required`, `name is required`, `name is too long`, `unit must be kg, tray, piece or bird`, `price is required and must be more than 0`, `unknown category`. `409` `item already exists: Katla` (same category, same name).
 
+#### Selling one stock item in several forms (`stock_link`)
+
+Buy **whole chicken in kg**, then sell it whole, with skin, or skinless. Keep **one** stock item (for example `Chicken (whole)`, kg) and add one price item for each form you sell, linked to that stock with a **yield**: how much of the sold item one kg of stock gives.
+
+```json
+{ "category_name": "chicken", "name": "Skinless chicken", "unit": "kg", "price": 340,
+  "stock_link": { "stock_item_id": "a1745d2e-7514-47f9-a417-3716581fd734", "yield_percent": 65 } }
+```
+- `stock_link` is optional. Send either `stock_item_id` (a row from `GET /v1/stock`) or `name` + `unit` (`kg`, `birds`, `trays`, `pieces`), and `yield_percent` (more than 0, at most 100, default 100).
+- The item's unit must fit the stock unit (`kg` with `kg`, `bird` with `birds`, `tray` with `trays`, `piece` with `pieces`). Otherwise `400` `unit … does not fit the stock unit …`. An unknown or other-shop `stock_item_id` returns `400` `stock_link: unknown stock item`.
+- The item in every response (`GET /v1/prices`, create, bulk, PATCH) has `"stock_link": { "name": "Chicken (whole)", "unit": "kg", "yield_percent": 65 }`, or `null` when it is not linked.
+- Suggested yields to show as defaults (the shop can change them): whole chicken 100, with skin about 75, skinless about 65.
+- `PATCH /v1/prices/items/{id}` (and `PATCH /v1/items/{id}`) accepts `stock_link` too: an object replaces the link, `null` removes it. Changing the item's unit to one that no longer fits the link returns `400`.
+- `POST /v1/prices/items/bulk` accepts `stock_link` on each item.
+
+How a sale uses it: for a bill line with an `item_id` that is linked, the server takes `qty ÷ (yield_percent ÷ 100)` off the linked stock at the bill's location. Example: stock 30 kg `Chicken (whole)`. Selling 2 kg whole takes 2 kg, 3 kg with skin (75%) takes 4 kg, 1.3 kg skinless (65%) takes 2 kg, so 22 kg is left. The stock history entry says, for example, `sold 1.3 Skinless chicken at 65% yield`. The line name is not used for stock when the item is linked. Items without a link work as before (matched by name).
+
 ### `POST /v1/prices/items/bulk` — owner
 
 The "Start from a ready list" screen. Request `{ "items": [ ...same fields as above... ] }` with 1 to 200 items. All or nothing: if any item fails, nothing is saved.
@@ -719,8 +736,8 @@ Copies the latest earlier price to today for every active item that has no price
 
 ### `PATCH /v1/prices/items/{id}` — owner, cashier
 
-Request: any of `{ "name": "Katla large", "unit": "piece", "category": "fish", "active": true }` (`category_id` also works; see section 18). Response `200` is the item. Renaming checks for duplicates again.
-Errors: `400` `send name, unit, category or active`, `name must be 1 to 80 characters`, `unit must be kg, tray, piece or bird`. `404` `item not found`. `409` `item already exists: <name>`.
+Request: any of `{ "name": "Katla large", "unit": "piece", "category": "fish", "active": true, "stock_link": null }` (`category_id` also works; see section 18). Response `200` is the item. Renaming checks for duplicates again.
+Errors: `400` `send name, unit, category, stock_link or active`, `name must be 1 to 80 characters`, `unit must be kg, tray, piece or bird`. `404` `item not found`. `409` `item already exists: <name>`.
 
 ### `DELETE /v1/prices/items/{id}` — owner
 
@@ -1213,7 +1230,7 @@ Send the same `Authorization: Bearer` token you want to end. Response `204`. The
 1. `POST /auth/otp/send`, then `POST /auth/otp/verify` and keep `access_token`.
 2. `GET /v1/me`. If `shops` is empty, show onboarding. When the user picks a logo, call `POST /v1/uploads/logo` and keep the `url`. On Submit, call `POST /v1/shops` with that `logo_url` and keep the returned `locations`. Otherwise pick a shop.
 3. Send `Authorization` and `X-Shop-ID` on everything below.
-4. New shop: show `GET /v1/setup` as the checklist. Prices: `POST /v1/prices/items/bulk` (ready list) or `POST /v1/prices/items`, and `PUT /v1/prices` each morning. Stock: `POST /v1/stock/in`.
+4. New shop: show `GET /v1/setup` as the checklist. Prices: `POST /v1/prices/items/bulk` (ready list) or `POST /v1/prices/items`, and `PUT /v1/prices` each morning. Stock: `POST /v1/stock/in`. To sell one stock item in several forms (whole, with skin, skinless chicken), add each form as a price item with `stock_link` (section 9).
 5. Home screen: `GET /v1/dashboard?period=today`.
 6. Customers tab: `GET /v1/customers/summary` and `GET /v1/customers?filter=`; tap one for `GET /v1/customers/{id}` and `/points`. At billing, `GET /v1/customers?q=`. To redeem points, call `/v1/points/otp/send` then `/v1/points/otp/verify`.
 7. `POST /v1/bills` with an `Idempotency-Key`. Retry with the same key if the network drops.
@@ -1228,3 +1245,5 @@ Send the same `Authorization: Bearer` token you want to end. Response `204`. The
 - An opening cash float for close-day.
 - Editing the shop timezone, and sync.
 - Editing or cancelling a saved bill.
+- `stock_link` is not accepted on the original `POST /v1/items`, and `GET /v1/prices/today` does not return it. Use `/v1/prices/items` and `GET /v1/prices`.
+- Dressing waste (skin, offal) is not tracked as stock.

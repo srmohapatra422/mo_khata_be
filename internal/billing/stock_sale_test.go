@@ -11,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"mohisab-api/internal/auth"
 	"mohisab-api/internal/db"
+	"mohisab-api/internal/pricing"
 	"mohisab-api/internal/stock"
 )
 
@@ -239,4 +241,142 @@ func cleanupShop(ctx context.Context, pool *pgxpool.Pool, shop uuid.UUID) {
 	} {
 		_, _ = pool.Exec(ctx, q, shop)
 	}
+}
+
+// Buy whole chicken in kg; sell it whole, with skin, or skinless. Each sold item is linked to the
+// one stock item with a yield, so 1 kg skinless takes 1/0.65 kg off the whole chicken.
+func TestIntegration_SellDressedFromWholeChicken(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var shop, loc, wholeStock uuid.UUID
+	must(pool.QueryRow(ctx, `insert into shops (name) values ('ZZ dressed-chicken test') returning id`).Scan(&shop))
+	defer cleanupShop(ctx, pool, shop)
+	must(pool.QueryRow(ctx, `insert into locations (shop_id, name, type) values ($1, 'Shop', 'shop') returning id`, shop).Scan(&loc))
+	must(pool.QueryRow(ctx, `insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
+		values ($1, $2, 'Chicken (whole)', 'chicken whole', 'kg', 30) returning id`, shop, loc).Scan(&wholeStock))
+
+	user := uuid.New()
+	member := auth.Member{ShopID: shop, Role: "owner"}
+	ctxFor := func(r *http.Request) *http.Request {
+		return r.WithContext(auth.WithMember(auth.WithUser(r.Context(), user), member))
+	}
+	ph := pricing.Handler{DB: pool}
+	createItem := func(body string) (int, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ph.CreateItem(rec, ctxFor(httptest.NewRequest(http.MethodPost, "/v1/prices/items", strings.NewReader(body))))
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	mk := func(name string, yield float64) uuid.UUID {
+		code, out := createItem(fmt.Sprintf(`{"category_name":"chicken","name":%q,"unit":"kg","price":300,
+			"stock_link":{"stock_item_id":%q,"yield_percent":%v}}`, name, wholeStock, yield))
+		if code != 201 {
+			t.Fatalf("create %s: %d %v", name, code, out)
+		}
+		link, _ := out["stock_link"].(map[string]any)
+		if link == nil || link["name"] != "Chicken (whole)" || link["unit"] != "kg" || link["yield_percent"] != yield {
+			t.Fatalf("stock_link in the response: %v", out["stock_link"])
+		}
+		id, _ := uuid.Parse(out["id"].(string))
+		return id
+	}
+	whole, skin, skinless := mk("Whole chicken", 100), mk("Chicken with skin", 75), mk("Skinless chicken", 65)
+
+	stockQty := func() float64 {
+		var q float64
+		must(pool.QueryRow(ctx, `select quantity::float8 from stock_items where id = $1`, wholeStock).Scan(&q))
+		return q
+	}
+	h := Handler{DB: pool}
+	sell := func(item uuid.UUID, name string, qty float64) {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%q,"location_id":%q,"payment_mode":"cash","lines":[{"item_id":%q,"name":%q,"qty":%v,"rate":300,"unit":"kg"}]}`,
+			uuid.New(), loc, item, name, qty)
+		rec := httptest.NewRecorder()
+		h.Create(rec, ctxFor(httptest.NewRequest(http.MethodPost, "/v1/bills", strings.NewReader(body))))
+		if rec.Code != 201 {
+			t.Fatalf("bill: %d %s", rec.Code, rec.Body)
+		}
+	}
+	near := func(got, want float64) {
+		t.Helper()
+		if d := got - want; d < -0.0011 || d > 0.0011 {
+			t.Fatalf("stock %v, want %v", got, want)
+		}
+	}
+
+	sell(whole, "Whole chicken", 2) // 100%: 2 kg
+	near(stockQty(), 28)
+	sell(skin, "Chicken with skin", 3) // 75%: 3 / 0.75 = 4 kg
+	near(stockQty(), 24)
+	sell(skinless, "Skinless chicken", 1.3) // 65%: 1.3 / 0.65 = 2 kg
+	near(stockQty(), 22)
+	sell(skinless, "Skinless chicken", 1) // 1.538 kg
+	near(stockQty(), 22-1.538)
+
+	var note string
+	must(pool.QueryRow(ctx, `select note from stock_movements where stock_item_id=$1 and kind='sale' order by id desc limit 1`, wholeStock).Scan(&note))
+	if !strings.Contains(note, "Skinless chicken") || !strings.Contains(note, "65% yield") {
+		t.Fatalf("movement note: %q", note)
+	}
+
+	t.Run("selling more than the whole chicken left stops at 0", func(t *testing.T) {
+		sell(skinless, "Skinless chicken", 500)
+		near(stockQty(), 0)
+	})
+
+	t.Run("a link that does not fit the unit is refused", func(t *testing.T) {
+		code, out := createItem(fmt.Sprintf(`{"category_name":"chicken","name":"Chicken piece","unit":"piece","price":50,
+			"stock_link":{"stock_item_id":%q,"yield_percent":50}}`, wholeStock))
+		if code != 400 {
+			t.Fatalf("status %d %v", code, out)
+		}
+	})
+	t.Run("a link to another shop's stock is refused", func(t *testing.T) {
+		code, _ := createItem(fmt.Sprintf(`{"category_name":"chicken","name":"Other","unit":"kg","price":50,
+			"stock_link":{"stock_item_id":%q}}`, uuid.New()))
+		if code != 400 {
+			t.Fatalf("status %d", code)
+		}
+	})
+	t.Run("PATCH changes the yield and removes the link", func(t *testing.T) {
+		patch := func(body string) (int, map[string]any) {
+			req := httptest.NewRequest(http.MethodPatch, "/v1/prices/items/"+skinless.String(), strings.NewReader(body))
+			rc := chi.NewRouteContext()
+			rc.URLParams.Add("id", skinless.String())
+			req = ctxFor(req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rc)))
+			rec := httptest.NewRecorder()
+			ph.PatchItem(rec, req)
+			var out map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			return rec.Code, out
+		}
+		code, out := patch(`{"stock_link":{"stock_item_id":"` + wholeStock.String() + `","yield_percent":60}}`)
+		if code != 200 || out["stock_link"].(map[string]any)["yield_percent"] != 60.0 {
+			t.Fatalf("set: %d %v", code, out)
+		}
+		code, out = patch(`{"stock_link":null}`)
+		if code != 200 || out["stock_link"] != nil {
+			t.Fatalf("remove: %d %v", code, out)
+		}
+		if code, _ = patch(`{"unit":"piece","stock_link":{"stock_item_id":"` + wholeStock.String() + `"}}`); code != 400 {
+			t.Fatalf("unit change with a link that no longer fits: %d", code)
+		}
+	})
 }

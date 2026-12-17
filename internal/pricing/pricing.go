@@ -54,6 +54,14 @@ type itemOut struct {
 	Price     *float64    `json:"price"`
 	Yesterday *float64    `json:"yesterday"`
 	Change    *float64    `json:"change"`
+	// Where the stock comes from. null = not linked (a sale then matches stock by the item's name).
+	StockLink *stockLinkOut `json:"stock_link"`
+}
+
+type stockLinkOut struct {
+	Name         string  `json:"name"`          // the stock item, e.g. "Chicken (whole)"
+	Unit         string  `json:"unit"`          // kg, birds, trays or pieces
+	YieldPercent float64 `json:"yield_percent"` // how much sellable item one unit of stock gives
 }
 
 type pricesOut struct {
@@ -72,7 +80,8 @@ func queryItems(ctx context.Context, q db.Querier, shopID uuid.UUID, day string,
 	rows, err := q.Query(ctx, `
 		select i.id, c.id, c.key, c.name, i.name, i.unit,
 		       (select p.price::float8 from item_prices p where p.item_id = i.id and p.day <= $2::date order by p.day desc limit 1),
-		       (select p.price::float8 from item_prices p where p.item_id = i.id and p.day <  $2::date order by p.day desc limit 1)
+		       (select p.price::float8 from item_prices p where p.item_id = i.id and p.day <  $2::date order by p.day desc limit 1),
+		       i.stock_name, i.stock_unit, i.yield_percent::float8
 		from items i join categories c on c.id = i.category_id join shops s on s.id = i.shop_id
 		where i.shop_id = $1
 		  and case when $3::uuid is null
@@ -87,9 +96,14 @@ func queryItems(ctx context.Context, q db.Querier, shopID uuid.UUID, day string,
 	out := []itemOut{}
 	for rows.Next() {
 		var it itemOut
+		var linkName, linkUnit *string
+		var linkYield float64
 		if err := rows.Scan(&it.ID, &it.Category.ID, &it.Category.Key, &it.Category.Name, &it.Name, &it.Unit,
-			&it.Price, &it.Yesterday); err != nil {
+			&it.Price, &it.Yesterday, &linkName, &linkUnit, &linkYield); err != nil {
 			return nil, err
+		}
+		if linkName != nil && linkUnit != nil {
+			it.StockLink = &stockLinkOut{Name: *linkName, Unit: *linkUnit, YieldPercent: linkYield}
 		}
 		if it.Price != nil && it.Yesterday != nil {
 			c := round2(*it.Price - *it.Yesterday)
@@ -187,6 +201,7 @@ type newItemIn struct {
 	Name         string     `json:"name"`
 	Unit         string     `json:"unit"`
 	Price        *float64   `json:"price"`
+	StockLink    *linkIn    `json:"stock_link"` // optional: the stock this item is sold from
 }
 
 // validate returns a message for the first problem, or "".
@@ -205,6 +220,9 @@ func (in *newItemIn) validate() string {
 		return "unit must be kg, tray, piece or bird"
 	case in.Price == nil || *in.Price <= 0:
 		return "price is required and must be more than 0"
+	}
+	if in.StockLink != nil {
+		return in.StockLink.validate(in.Unit)
 	}
 	return ""
 }
@@ -232,11 +250,16 @@ func createItem(ctx context.Context, tx pgx.Tx, m auth.Member, userID uuid.UUID,
 	if dup {
 		return uuid.Nil, httpx.Conflict("item already exists: " + in.Name)
 	}
+	link, err := resolveLink(ctx, tx, m.ShopID, in.StockLink, in.Unit)
+	if err != nil {
+		return uuid.Nil, err
+	}
 	var id uuid.UUID
 	err = tx.QueryRow(ctx, `
-		insert into items (shop_id, category, category_id, name, name_norm, unit)
-		values ($1, $2, $3, $4, $5, $6) returning id`,
-		m.ShopID, catalog.ItemCategoryValue(cat), cat.ID, in.Name, norm, in.Unit).Scan(&id)
+		insert into items (shop_id, category, category_id, name, name_norm, unit, stock_name, stock_unit, yield_percent)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id`,
+		m.ShopID, catalog.ItemCategoryValue(cat), cat.ID, in.Name, norm, in.Unit,
+		link.Name, link.Unit, link.Yield).Scan(&id)
 	if isUniqueViolation(err) {
 		return uuid.Nil, httpx.Conflict("item already exists: " + in.Name)
 	}
@@ -468,6 +491,7 @@ type patchItemIn struct {
 	Active     *bool      `json:"active"`
 	Category   *string    `json:"category"`    // key (chicken, fish, ..., other) or a category name
 	CategoryID *uuid.UUID `json:"category_id"` // or the id from GET /v1/categories
+	StockLink  optLink    `json:"stock_link"`  // an object links the item to stock, null removes the link
 }
 
 // PATCH /v1/prices/items/{id} (owner, cashier)
@@ -482,8 +506,8 @@ func (h Handler) PatchItem(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if in.Name == nil && in.Unit == nil && in.Active == nil && in.Category == nil && in.CategoryID == nil {
-		httpx.Error(w, http.StatusBadRequest, "send name, unit, category or active")
+	if in.Name == nil && in.Unit == nil && in.Active == nil && in.Category == nil && in.CategoryID == nil && !in.StockLink.Set {
+		httpx.Error(w, http.StatusBadRequest, "send name, unit, category, stock_link or active")
 		return
 	}
 	if in.Category != nil {
@@ -523,8 +547,11 @@ func (h Handler) PatchItem(w http.ResponseWriter, r *http.Request) {
 	var curName, curUnit string
 	var curActive bool
 	var catID uuid.UUID
-	err = tx.QueryRow(ctx, `select name, unit, active, category_id from items where id = $1 and shop_id = $2 for update`,
-		id, m.ShopID).Scan(&curName, &curUnit, &curActive, &catID)
+	var curLinkName, curLinkUnit *string
+	var curYield float64
+	err = tx.QueryRow(ctx, `select name, unit, active, category_id, stock_name, stock_unit, yield_percent::float8
+		from items where id = $1 and shop_id = $2 for update`,
+		id, m.ShopID).Scan(&curName, &curUnit, &curActive, &catID, &curLinkName, &curLinkUnit, &curYield)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.Error(w, http.StatusNotFound, "item not found")
 		return
@@ -572,6 +599,24 @@ func (h Handler) PatchItem(w http.ResponseWriter, r *http.Request) {
 	if in.Active != nil {
 		newActive = *in.Active
 	}
+	// The stock link: sent = replace (or remove with null); not sent = keep, but the unit must still fit.
+	link := linkVals{Name: curLinkName, Unit: curLinkUnit, Yield: curYield}
+	switch {
+	case in.StockLink.Set && in.StockLink.Value == nil:
+		link = linkVals{Yield: 100}
+	case in.StockLink.Set:
+		if msg := in.StockLink.Value.validate(newUnit); msg != "" {
+			httpx.Error(w, http.StatusBadRequest, msg)
+			return
+		}
+		if link, err = resolveLink(ctx, tx, m.ShopID, in.StockLink.Value, newUnit); err != nil {
+			httpx.Fail(w, err)
+			return
+		}
+	case link.Name != nil && !unitFits(newUnit, *link.Unit):
+		httpx.Error(w, http.StatusBadRequest, "unit "+newUnit+" does not fit the linked stock unit "+*link.Unit+": change or remove stock_link")
+		return
+	}
 	norm := names.NormalizeName(newName)
 	if newActive && (newName != curName || !curActive || catChanged) {
 		var dup bool
@@ -588,9 +633,10 @@ func (h Handler) PatchItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := tx.Exec(ctx, `
 		update items set name = $2, name_norm = $3, unit = $4, active = $5,
-		  category_id = $6::uuid, category = case when $7::text = '' then category else $7::text end
+		  category_id = $6::uuid, category = case when $7::text = '' then category else $7::text end,
+		  stock_name = $8, stock_unit = $9, yield_percent = $10
 		where id = $1`,
-		id, newName, norm, newUnit, newActive, newCat, newCatKey); err != nil {
+		id, newName, norm, newUnit, newActive, newCat, newCatKey, link.Name, link.Unit, link.Yield); err != nil {
 		if isUniqueViolation(err) {
 			httpx.Error(w, http.StatusConflict, "item already exists: "+newName)
 			return

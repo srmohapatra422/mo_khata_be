@@ -489,7 +489,7 @@ func pickSale(rows []saleRow, candidates []string, unit string) (saleRow, bool) 
 // unit is known) and logs a 'sale' movement. It runs in the caller's transaction. No match means
 // nothing happens. The quantity never goes below 0 (the log records what was really taken), and a
 // sale is never refused because of stock.
-func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, itemID *uuid.UUID, name, unit string, qty float64) error {
+func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, itemID *uuid.UUID, name, unit string, qty float64, note string) error {
 	cands := SaleNames(name)
 	qty = math.Round(qty*1000) / 1000
 	if len(cands) == 0 || !(qty > 0) {
@@ -532,8 +532,8 @@ func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, u
 		return nil // nothing was left to take
 	}
 	_, err = q.Exec(ctx, `
-		insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, source, ref_id, created_by)
-		values ($1, $2, $3, 'sale', $4::numeric, 'bill', $5, $6)`,
-		shopID, locationID, hit.ID, -taken, billID, userID)
+		insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, source, note, ref_id, created_by)
+		values ($1, $2, $3, 'sale', $4::numeric, 'bill', nullif($5::text, ''), $6, $7)`,
+		shopID, locationID, hit.ID, -taken, note, billID, userID)
 	return err
 }
