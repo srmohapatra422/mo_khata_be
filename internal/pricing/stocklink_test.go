@@ -2,6 +2,7 @@ package pricing
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/google/uuid"
@@ -51,7 +52,7 @@ func TestLinkValidate(t *testing.T) {
 		{"kg item from trays", linkIn{Name: "Egg", Unit: "trays"}, "kg", true},
 		{"units 0", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(0)}, "piece", true},
 		{"units negative", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(-30)}, "piece", true},
-		{"units rounds to 0", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(0.0001)}, "piece", true},
+		{"units rounds to 0", linkIn{Name: "Egg", Unit: "trays", UnitsPerStockUnit: fp(0.0000004)}, "piece", true},
 		{"yield 65 with units 1", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(65), UnitsPerStockUnit: fp(1)}, "kg", false},
 		{"yield with decimals", linkIn{Name: "Chicken", Unit: "kg", YieldPercent: fp(62.5)}, "kg", false},
 	}
@@ -103,7 +104,7 @@ func TestDefaultUnitsPer(t *testing.T) {
 }
 
 func TestCleanUnitsPer(t *testing.T) {
-	if v, msg := cleanUnitsPer(fp(30.12349)); msg != "" || v != 30.123 {
+	if v, msg := cleanUnitsPer(fp(30.1234549)); msg != "" || v != 30.123455 {
 		t.Errorf("%v %q", v, msg)
 	}
 	if _, msg := cleanUnitsPer(fp(0)); msg != "units_per_stock_unit must be more than 0" {
@@ -111,5 +112,27 @@ func TestCleanUnitsPer(t *testing.T) {
 	}
 	if _, msg := cleanUnitsPer(nil); msg != "" {
 		t.Errorf("nil: %q", msg)
+	}
+}
+
+func TestBirdFromKgStock(t *testing.T) {
+	if !unitFits("bird", "kg") {
+		t.Fatal("a bird should fit kg stock")
+	}
+	l := &linkIn{Name: "Broiler", Unit: "kg"}
+	if msg := l.validate("bird"); msg == "" {
+		t.Fatal("a bird from kg stock needs units_per_stock_unit")
+	}
+	per := 1 / 1.5 // 1.5 kg a bird
+	l = &linkIn{Name: "Broiler", Unit: "kg", UnitsPerStockUnit: &per}
+	if msg := l.validate("bird"); msg != "" {
+		t.Fatalf("valid bird link rejected: %s", msg)
+	}
+	if got, _ := cleanUnitsPer(&per); got != 0.666667 {
+		t.Fatalf("birds per kg kept as %v, want 0.666667", got)
+	}
+	// 2 birds at 100% yield take 2 / 0.666667 = 3 kg (rounded to 4 places like the bill does)
+	if kg := math.Round(2/0.666667*10000) / 10000; kg != 3.0000 && kg != 3.0001 {
+		t.Fatalf("2 birds = %v kg", kg)
 	}
 }

@@ -53,6 +53,16 @@ type billOut struct {
 	PointsEarned   int       `json:"points_earned"`
 	PointsBalance  *int      `json:"points_balance"`
 	AlreadySaved   bool      `json:"already_saved"`
+	// What each line did to stock (new bills only). Lets the app say "stock not tracked" instead of guessing.
+	Stock []stockLineOut `json:"stock,omitempty"`
+}
+
+type stockLineOut struct {
+	Line   int        `json:"line"` // index in lines
+	ItemID *uuid.UUID `json:"item_id"`
+	Name   string     `json:"name"`
+	Linked bool       `json:"linked"` // sold from a stock_link (true) or matched by name (false)
+	stock.SaleResult
 }
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
@@ -230,7 +240,8 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 7. Lines + stock out.
-	for _, l := range in.Lines {
+	var stockOut []stockLineOut
+	for li, l := range in.Lines {
 		var note *string
 		if n := strings.TrimSpace(l.Note); n != "" {
 			note = &n
@@ -278,10 +289,12 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 			stockQty = math.Round(stockQty*10000) / 10000
 			saleNote = linkNote(l.Qty, l.Name, unit, yield, stockQty, stockUnit, unitsPer)
 		}
-		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, stockName, stockUnit, stockQty, saleNote); err != nil {
+		sale, err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, stockName, stockUnit, stockQty, saleNote)
+		if err != nil {
 			httpx.Fail(w, err)
 			return
 		}
+		stockOut = append(stockOut, stockLineOut{Line: li, ItemID: l.ItemID, Name: l.Name, Linked: linkName != nil && linkUnit != nil, SaleResult: sale})
 		if l.ItemID != nil {
 			if _, err := tx.Exec(ctx, `
 				insert into stock_ledger (shop_id, location_id, item_id, qty, kind, ref_id, created_by)
@@ -326,7 +339,7 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 	// TODO: queue the WhatsApp bill message (River job) after commit.
 	httpx.JSON(w, http.StatusCreated, billOut{
 		ID: in.ID, Total: total, PointsDiscount: discount, Payable: payable,
-		PointsEarned: earned, PointsBalance: balance,
+		PointsEarned: earned, PointsBalance: balance, Stock: stockOut,
 	})
 }
 

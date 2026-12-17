@@ -174,6 +174,7 @@ func main() {
 				r.Post("/prices/items", priceH.CreateItem)
 				r.Put("/prices", priceH.SaveRates)
 				r.Post("/prices/keep-yesterday", priceH.KeepYesterday)
+				r.Post("/prices/auto-link", priceH.AutoLink)
 				r.Patch("/prices/items/{id}", priceH.PatchItem)
 			})
 

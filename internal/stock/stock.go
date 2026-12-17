@@ -497,53 +497,79 @@ func pickSale(rows []saleRow, candidates []string, unit string) (saleRow, bool) 
 // unit is known) and logs a 'sale' movement. It runs in the caller's transaction. No match means
 // nothing happens. The quantity never goes below 0 (the log records what was really taken), and a
 // sale is never refused because of stock.
-func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, itemID *uuid.UUID, name, unit string, qty float64, note string) error {
+func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, itemID *uuid.UUID, name, unit string, qty float64, note string) (SaleResult, error) {
 	cands := SaleNames(name)
 	qty = math.Round(qty*1000) / 1000
 	if len(cands) == 0 || !(qty > 0) {
-		return nil
+		return SaleResult{Status: SaleNoMatch}, nil
 	}
 	rows, err := q.Query(ctx, `
 		select id, name_norm, unit, quantity::float8 from stock_items
 		where shop_id = $1 and location_id = $2 and active order by name_norm, unit for update`, shopID, locationID)
 	if err != nil {
-		return err
+		return SaleResult{}, err
 	}
 	var all []saleRow
 	for rows.Next() {
 		var r saleRow
 		if err := rows.Scan(&r.ID, &r.NameNorm, &r.Unit, &r.Quantity); err != nil {
 			rows.Close()
-			return err
+			return SaleResult{}, err
 		}
 		all = append(all, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return SaleResult{}, err
 	}
 
 	hit, ok := pickSale(all, cands, unit)
 	if !ok {
 		log.Printf("sale stock: bill=%s item=%v name=%q unit=%q location=%s -> no match", billID, itemID, cands[0], unit, locationID)
-		return nil
+		return SaleResult{Status: SaleNoMatch}, nil
 	}
 	taken := math.Min(hit.Quantity, qty)
+	left := math.Max(hit.Quantity-qty, 0)
+	res := SaleResult{Status: SaleDeducted, StockItemID: &hit.ID, Unit: hit.Unit, Wanted: qty, Taken: taken, Left: left}
 	if _, err := q.Exec(ctx, `
 		update stock_items set quantity = greatest(quantity - $2::numeric, 0), updated_at = now() where id = $1::uuid`,
 		hit.ID, qty); err != nil {
-		return err
+		return SaleResult{}, err
 	}
+	_ = q.QueryRow(ctx, `select name from stock_items where id = $1`, hit.ID).Scan(&res.StockName)
 	log.Printf("sale stock: bill=%s item=%v name=%q unit=%q location=%s -> stock=%s old=%v new=%v",
-		billID, itemID, cands[0], unit, locationID, hit.ID, hit.Quantity, math.Max(hit.Quantity-qty, 0))
+		billID, itemID, cands[0], unit, locationID, hit.ID, hit.Quantity, left)
 	if taken <= 0 {
-		return nil // nothing was left to take
+		res.Status = SaleOutOfStock
+		return res, nil // nothing was left to take
+	}
+	if taken < qty {
+		res.Status = SaleShort
 	}
 	_, err = q.Exec(ctx, `
 		insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, source, note, ref_id, created_by)
 		values ($1, $2, $3, 'sale', $4::numeric, 'bill', nullif($5::text, ''), $6, $7)`,
 		shopID, locationID, hit.ID, -taken, note, billID, userID)
-	return err
+	return res, err
+}
+
+// Sale statuses reported to the app, so it never has to guess whether stock moved.
+const (
+	SaleDeducted   = "deducted"     // the whole quantity came off stock
+	SaleShort      = "short"        // stock was lower than the sale: it went to 0
+	SaleOutOfStock = "out_of_stock" // the stock row exists but was already 0
+	SaleNoMatch    = "no_match"     // no stock row matched this line at the bill's location
+)
+
+// SaleResult is what one bill line did to stock. Wanted, Taken and Left are in the stock row's unit.
+type SaleResult struct {
+	Status      string     `json:"status"`
+	StockItemID *uuid.UUID `json:"stock_item_id,omitempty"`
+	StockName   string     `json:"stock_name,omitempty"`
+	Unit        string     `json:"unit,omitempty"`
+	Wanted      float64    `json:"wanted"`
+	Taken       float64    `json:"taken"`
+	Left        float64    `json:"left"`
 }
 
 // ---------- remove ----------

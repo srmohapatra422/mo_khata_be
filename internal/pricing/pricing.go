@@ -256,6 +256,16 @@ func createItem(ctx context.Context, tx pgx.Tx, m auth.Member, userID uuid.UUID,
 	if err != nil {
 		return uuid.Nil, err
 	}
+	if in.StockLink == nil {
+		// No link sent: tie the item to the stock it is sold from, when one stock item clearly fits.
+		cands, err := shopStock(ctx, tx, m.ShopID)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if lv, ok := guessLink(in.Name, in.Unit, cands); ok {
+			link = lv
+		}
+	}
 	var id uuid.UUID
 	err = tx.QueryRow(ctx, `
 		insert into items (shop_id, category, category_id, name, name_norm, unit, stock_name, stock_unit, yield_percent, units_per_stock_unit)

@@ -56,11 +56,21 @@ func (o *optLink) UnmarshalJSON(b []byte) error {
 const piecesPerTray = 30
 
 // unitFits reports whether an item sold by itemUnit (kg, bird, tray, piece) can come from stock kept
-// in stockUnit (kg, birds, trays, pieces): the same kind of unit, or pieces from trays and trays from pieces.
+// in stockUnit (kg, birds, trays, pieces): the same kind of unit, pieces from trays, trays from pieces,
+// or whole birds from stock kept in kg (needs the birds per kg, see needsExplicitUnits).
 func unitFits(itemUnit, stockUnit string) bool {
 	su := stock.UnitFromItemUnit(itemUnit)
-	return su == stockUnit || (itemUnit == "piece" && stockUnit == "trays") || (itemUnit == "tray" && stockUnit == "pieces")
+	return su == stockUnit || (itemUnit == "piece" && stockUnit == "trays") || (itemUnit == "tray" && stockUnit == "pieces") ||
+		(itemUnit == "bird" && stockUnit == "kg")
 }
+
+// needsExplicitUnits is true when no sensible default exists for units_per_stock_unit: a bird sold from
+// stock kept in kg depends on the shop's average bird weight (1.5 kg a bird = 1/1.5 = 0.666667 birds per kg).
+func needsExplicitUnits(itemUnit, stockUnit string) bool {
+	return itemUnit == "bird" && stockUnit == "kg"
+}
+
+const needsBirdsPerKg = "units_per_stock_unit is required for a bird sold from kg stock: birds per kg, which is 1 divided by the average weight of a bird in kg"
 
 // defaultUnitsPer is units_per_stock_unit when none is sent.
 func defaultUnitsPer(itemUnit, stockUnit string) float64 {
@@ -73,12 +83,13 @@ func defaultUnitsPer(itemUnit, stockUnit string) float64 {
 	return 1
 }
 
-// cleanUnitsPer checks a sent units_per_stock_unit and rounds it to 3 decimals. "" means fine.
+// cleanUnitsPer checks a sent units_per_stock_unit and rounds it to 6 decimals (what the column keeps,
+// so 1/1.5 birds per kg stays exact enough). "" means fine.
 func cleanUnitsPer(v *float64) (float64, string) {
 	if v == nil {
 		return 0, ""
 	}
-	r := math.Round(*v*1000) / 1000
+	r := math.Round(*v*1e6) / 1e6
 	if math.IsNaN(*v) || math.IsInf(*v, 0) || r <= 0 {
 		return 0, "units_per_stock_unit must be more than 0"
 	}
@@ -105,6 +116,9 @@ func (l *linkIn) validate(itemUnit string) string {
 		l.Unit = u
 		if !unitFits(itemUnit, u) {
 			return "unit " + itemUnit + " does not fit the stock unit " + u
+		}
+		if needsExplicitUnits(itemUnit, u) && l.UnitsPerStockUnit == nil {
+			return needsBirdsPerKg
 		}
 	}
 	if l.YieldPercent != nil && (math.IsNaN(*l.YieldPercent) || *l.YieldPercent <= 0 || *l.YieldPercent > 100) {
@@ -153,6 +167,9 @@ func resolveLink(ctx context.Context, q db.Querier, shopID uuid.UUID, in *linkIn
 	}
 	if !unitFits(itemUnit, unit) {
 		return out, httpx.BadRequest("unit " + itemUnit + " does not fit the stock unit " + unit)
+	}
+	if needsExplicitUnits(itemUnit, unit) && in.UnitsPerStockUnit == nil {
+		return out, httpx.BadRequest(needsBirdsPerKg)
 	}
 	out.Name, out.Unit = &name, &unit
 	out.Units = units
