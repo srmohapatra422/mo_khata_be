@@ -230,9 +230,9 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 		if n := strings.TrimSpace(l.Note); n != "" {
 			note = &n
 		}
-		// The unit comes from the price item when there is one, otherwise from the line.
+		// The line's own unit wins; without one, the price item's unit is used.
 		unit := strings.TrimSpace(l.Unit)
-		if l.ItemID != nil {
+		if l.ItemID != nil && unit == "" {
 			var itemUnit string
 			err := tx.QueryRow(ctx, `select unit from items where id = $1 and shop_id = $2`, *l.ItemID, m.ShopID).Scan(&itemUnit)
 			if err == nil {
@@ -254,7 +254,7 @@ func (h Handler) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Take the sold quantity off the matching stock item, if there is one.
-		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.Name, stock.UnitFromItemUnit(unit), l.Qty); err != nil {
+		if err := stock.RecordSale(ctx, tx, m.ShopID, in.LocationID, in.ID, userID, l.ItemID, l.Name, stock.UnitFromItemUnit(unit), l.Qty); err != nil {
 			httpx.Fail(w, err)
 			return
 		}

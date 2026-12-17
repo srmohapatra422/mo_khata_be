@@ -1,0 +1,242 @@
+package billing
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mohisab-api/internal/auth"
+	"mohisab-api/internal/db"
+	"mohisab-api/internal/stock"
+)
+
+// Runs against a real database. Set TEST_DATABASE_URL to run it; it creates and deletes its own shop.
+func TestIntegration_BillReducesStock(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := db.NewPool(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	var shop, loc, otherLoc, broilerItem uuid.UUID
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(pool.QueryRow(ctx, `insert into shops (name) values ('ZZ stock-sale test') returning id`).Scan(&shop))
+	defer cleanupShop(ctx, pool, shop)
+	must(pool.QueryRow(ctx, `insert into locations (shop_id, name, type) values ($1, 'Shop', 'shop') returning id`, shop).Scan(&loc))
+	must(pool.QueryRow(ctx, `insert into locations (shop_id, name, type) values ($1, 'Farm', 'farm') returning id`, shop).Scan(&otherLoc))
+	must(pool.QueryRow(ctx, `insert into items (shop_id, category, name, unit) values ($1, 'chicken', 'Broiler', 'kg') returning id`, shop).Scan(&broilerItem))
+
+	addStock := func(location uuid.UUID, name, unit string, qty float64) {
+		t.Helper()
+		_, err := pool.Exec(ctx, `insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
+			values ($1, $2, $3, $4, $5, $6)`, shop, location, name, strings.ToLower(name), unit, qty)
+		must(err)
+	}
+	addStock(loc, "Broiler", "kg", 10)
+	addStock(loc, "Chicken curry", "birds", 6) // for the "bird" unit test
+	addStock(loc, "egg", "trays", 5)
+	addStock(otherLoc, "Broiler", "kg", 10) // same item, other location
+
+	qty := func(location uuid.UUID, name, unit string) float64 {
+		t.Helper()
+		var q float64
+		must(pool.QueryRow(ctx, `select quantity::float8 from stock_items where shop_id=$1 and location_id=$2 and name=$3 and unit=$4`,
+			shop, location, name, unit).Scan(&q))
+		return q
+	}
+	h := Handler{DB: pool}
+	user := uuid.New()
+	post := func(id uuid.UUID, location uuid.UUID, lines string) (int, billOut) {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%q,"location_id":%q,"payment_mode":"cash","created_at":%q,"lines":%s}`,
+			id, location, time.Now().Format(time.RFC3339), lines)
+		req := httptest.NewRequest(http.MethodPost, "/v1/bills", strings.NewReader(body))
+		c := auth.WithMember(auth.WithUser(req.Context(), user), auth.Member{ShopID: shop, Role: "owner"})
+		rec := httptest.NewRecorder()
+		h.Create(rec, req.WithContext(c))
+		var out billOut
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	line := func(item *uuid.UUID, name string, q float64, unit string) string {
+		it := "null"
+		if item != nil {
+			it = `"` + item.String() + `"`
+		}
+		return fmt.Sprintf(`[{"item_id":%s,"name":%q,"qty":%v,"rate":320,"unit":%q}]`, it, name, q, unit)
+	}
+
+	t.Run("1.5 kg of Broiler: 10 -> 8.5, and GET /v1/stock shows it", func(t *testing.T) {
+		if code, _ := post(uuid.New(), loc, line(&broilerItem, "Broiler", 1.5, "kg")); code != 201 {
+			t.Fatalf("status %d", code)
+		}
+		if got := qty(loc, "Broiler", "kg"); got != 8.5 {
+			t.Fatalf("stock %v want 8.5", got)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/stock?location_id="+loc.String(), nil)
+		c := auth.WithMember(auth.WithUser(req.Context(), user), auth.Member{ShopID: shop, Role: "owner"})
+		rec := httptest.NewRecorder()
+		stock.Handler{DB: pool}.List(rec, req.WithContext(c))
+		var list struct {
+			Items []struct {
+				Name     string  `json:"name"`
+				Unit     string  `json:"unit"`
+				Quantity float64 `json:"quantity"`
+			} `json:"items"`
+		}
+		must(json.Unmarshal(rec.Body.Bytes(), &list))
+		found := false
+		for _, it := range list.Items {
+			if it.Name == "Broiler" && it.Unit == "kg" {
+				found = it.Quantity == 8.5
+			}
+		}
+		if !found {
+			t.Fatalf("GET /v1/stock does not show 8.5: %s", rec.Body)
+		}
+	})
+
+	t.Run("the same bill id twice reduces stock once", func(t *testing.T) {
+		id := uuid.New()
+		before := qty(loc, "Broiler", "kg")
+		c1, _ := post(id, loc, line(nil, "Broiler", 1, "kg"))
+		c2, out := post(id, loc, line(nil, "Broiler", 1, "kg"))
+		if c1 != 201 || c2 != 200 || !out.AlreadySaved {
+			t.Fatalf("statuses %d %d saved=%v", c1, c2, out.AlreadySaved)
+		}
+		if got := qty(loc, "Broiler", "kg"); got != before-1 {
+			t.Fatalf("stock %v want %v", got, before-1)
+		}
+	})
+
+	t.Run("a sale logs one 'sale' movement with the bill id", func(t *testing.T) {
+		id := uuid.New()
+		post(id, loc, line(nil, "Broiler", 0.5, "kg"))
+		var n int
+		var sum float64
+		must(pool.QueryRow(ctx, `select count(*), coalesce(sum(quantity),0)::float8 from stock_movements
+			where shop_id=$1 and kind='sale' and source='bill' and ref_id=$2`, shop, id).Scan(&n, &sum))
+		if n != 1 || sum != -0.5 {
+			t.Fatalf("movements %d sum %v", n, sum)
+		}
+	})
+
+	t.Run("unit bird matches stock unit birds", func(t *testing.T) {
+		if code, _ := post(uuid.New(), loc, line(nil, "Chicken curry", 2, "bird")); code != 201 {
+			t.Fatalf("status %d", code)
+		}
+		if got := qty(loc, "Chicken curry", "birds"); got != 4 {
+			t.Fatalf("stock %v want 4", got)
+		}
+	})
+
+	t.Run("Eggs line takes from stock 'egg'", func(t *testing.T) {
+		post(uuid.New(), loc, line(nil, "Eggs", 2, "tray"))
+		if got := qty(loc, "egg", "trays"); got != 3 {
+			t.Fatalf("stock %v want 3", got)
+		}
+		post(uuid.New(), loc, line(nil, "anda", 1, "tray"))
+		if got := qty(loc, "egg", "trays"); got != 2 {
+			t.Fatalf("anda: stock %v want 2", got)
+		}
+	})
+
+	t.Run("name with ' · ' falls back to the part before it", func(t *testing.T) {
+		before := qty(loc, "Broiler", "kg")
+		post(uuid.New(), loc, line(&broilerItem, "Broiler · Boneless", 1, "kg"))
+		if got := qty(loc, "Broiler", "kg"); got != before-1 {
+			t.Fatalf("stock %v want %v", got, before-1)
+		}
+	})
+
+	t.Run("the line's unit wins over the price item's unit", func(t *testing.T) {
+		before := qty(loc, "Broiler", "kg")
+		// the price item is in kg, but this line is sold by the bird: there is no 'Broiler' in birds
+		post(uuid.New(), loc, line(&broilerItem, "Broiler", 1, "bird"))
+		if got := qty(loc, "Broiler", "kg"); got != before {
+			t.Fatalf("kg stock changed to %v, want %v", got, before)
+		}
+	})
+
+	t.Run("no unit and an item: the price item's unit is used", func(t *testing.T) {
+		before := qty(loc, "Broiler", "kg")
+		post(uuid.New(), loc, line(&broilerItem, "Broiler", 1, ""))
+		if got := qty(loc, "Broiler", "kg"); got != before-1 {
+			t.Fatalf("stock %v want %v", got, before-1)
+		}
+	})
+
+	t.Run("same item in another location is unchanged", func(t *testing.T) {
+		if got := qty(otherLoc, "Broiler", "kg"); got != 10 {
+			t.Fatalf("other location changed to %v", got)
+		}
+	})
+
+	t.Run("a line without item_id still reduces by name", func(t *testing.T) {
+		before := qty(loc, "Broiler", "kg")
+		post(uuid.New(), loc, line(nil, "Broiler", 1, "kg"))
+		if got := qty(loc, "Broiler", "kg"); got != before-1 {
+			t.Fatalf("stock %v want %v", got, before-1)
+		}
+	})
+
+	t.Run("an unknown item changes nothing", func(t *testing.T) {
+		before := qty(loc, "Broiler", "kg")
+		if code, _ := post(uuid.New(), loc, line(nil, "Mutton", 3, "kg")); code != 201 {
+			t.Fatalf("status %d", code)
+		}
+		if got := qty(loc, "Broiler", "kg"); got != before {
+			t.Fatalf("stock changed to %v", got)
+		}
+	})
+
+	t.Run("more than the stock: stock 0, bill still 201", func(t *testing.T) {
+		id := uuid.New()
+		code, _ := post(id, loc, line(nil, "Broiler", 500, "kg"))
+		if code != 201 {
+			t.Fatalf("status %d", code)
+		}
+		if got := qty(loc, "Broiler", "kg"); got != 0 {
+			t.Fatalf("stock %v want 0", got)
+		}
+		var sum float64
+		must(pool.QueryRow(ctx, `select coalesce(sum(quantity),0)::float8 from stock_movements where ref_id=$1 and kind='sale'`, id).Scan(&sum))
+		if sum < -10 || sum >= 0 {
+			t.Fatalf("log should record what was really taken (at most the 10 kg on hand), got %v", sum)
+		}
+		// selling from an empty shelf is still fine and logs nothing
+		if code, _ := post(uuid.New(), loc, line(nil, "Broiler", 1, "kg")); code != 201 {
+			t.Fatalf("empty shelf: status %d", code)
+		}
+	})
+}
+
+func cleanupShop(ctx context.Context, pool *pgxpool.Pool, shop uuid.UUID) {
+	for _, q := range []string{
+		`delete from stock_ledger where shop_id = $1`,
+		`delete from points_ledger where shop_id = $1`,
+		`delete from bills where shop_id = $1`,
+		`delete from shops where id = $1`,
+	} {
+		_, _ = pool.Exec(ctx, q, shop)
+	}
+}

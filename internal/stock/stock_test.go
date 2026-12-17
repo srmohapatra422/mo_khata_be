@@ -153,3 +153,69 @@ func TestRolesAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestSaleNames(t *testing.T) {
+	tests := []struct {
+		in   string
+		want []string
+	}{
+		{"Broiler", []string{"broiler"}},
+		{"  Broiler   Boneless ", []string{"broiler boneles"}},
+		{"Broiler · Boneless", []string{"broiler boneles", "broiler"}},
+		{"Broiler·Boneless", []string{"broiler boneles", "broiler"}},
+		{"Eggs", []string{"egg"}},
+		{"anda", []string{"egg"}},
+		{"", []string{}},
+		{"· x", []string{"x"}},
+	}
+	for _, tt := range tests {
+		got := SaleNames(tt.in)
+		if len(got) != len(tt.want) {
+			t.Errorf("%q: got %v want %v", tt.in, got, tt.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tt.want[i] {
+				t.Errorf("%q: got %v want %v", tt.in, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestPickSale(t *testing.T) {
+	id := func() uuid.UUID { return uuid.New() }
+	broilerKg, broilerBirds, eggs, rohu := saleRow{id(), "broiler", "kg", 10}, saleRow{id(), "broiler", "birds", 4}, saleRow{id(), "egg", "trays", 3}, saleRow{id(), "rohu", "kg", 8}
+	rows := []saleRow{broilerBirds, broilerKg, eggs, rohu}
+	tests := []struct {
+		name string
+		line string
+		unit string
+		want *saleRow
+	}{
+		{"exact, unit kg", "Broiler", "kg", &broilerKg},
+		{"exact, unit birds", "Broiler", "birds", &broilerBirds},
+		{"no unit picks the one with most stock", "Broiler", "", &broilerKg},
+		{"unit that has no row", "Broiler", "pieces", nil},
+		{"plural and case", "EGGS", "trays", &eggs},
+		{"hindi word", "anda", "", &eggs},
+		{"part before the dot", "Broiler · Boneless", "kg", &broilerKg},
+		{"full name wins over the part", "Rohu · Fresh", "kg", &rohu},
+		{"small typo", "Broilar", "kg", &broilerKg},
+		{"different item", "Mutton", "", nil},
+		{"short names do not typo-match", "egr", "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := pickSale(rows, SaleNames(tt.line), UnitFromItemUnit(tt.unit))
+			if tt.want == nil {
+				if ok {
+					t.Fatalf("want no match, got %+v", got)
+				}
+				return
+			}
+			if !ok || got.ID != tt.want.ID {
+				t.Fatalf("got %+v ok=%v want %+v", got, ok, *tt.want)
+			}
+		})
+	}
+}

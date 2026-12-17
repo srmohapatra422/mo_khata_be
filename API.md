@@ -88,7 +88,7 @@ Access: **public** no token, **token** Bearer token, **any** token + `X-Shop-ID`
 | `POST /v1/uploads/logo` | token | upload logo or avatar | 4 |
 | `GET /v1/prices/today`, `POST /v1/items`, `PUT /v1/prices/today` | any / owner / owner | original price endpoints | 5 |
 | `PATCH /v1/items/{id}`, `DELETE /v1/items/{id}` | owner | edit (incl. category), hide item | 18 |
-| `GET /v1/customers`, `GET /v1/customers/summary` | any | customers list (filters, sort, paging), summary counts | 6 |
+| `GET /v1/customers?q=`, `GET /v1/customers/summary` | any | customers list (filters, sort, paging), summary counts | 6 |
 | `GET /v1/customers/{id}`, `GET /v1/customers/{id}/points` | any | customer details, points history | 6 |
 | `PATCH /v1/customers/{id}` | owner, cashier | name, WhatsApp consent, business flag (owner) | 6 |
 | `POST /v1/customers/{id}/payments` | owner, cashier | record a credit payment | 6 |
@@ -410,7 +410,9 @@ Derived values (computed on every request, nothing is stored):
 
 Points: the balance is the sum of the customer's points history. Earned points expire after the shop's expiry months (default 12). Redeeming uses the **oldest** earned points first. Points past their date are written off automatically (kind `expired`) the next time the customer or the list is read, or a bill is saved.
 
-### `GET /v1/customers` — shop (any role)
+### `GET /v1/customers?q=` — shop (any role)
+
+Search box and customer picker. `q` matches the phone or the name (case-insensitive, partial). Example: `GET /v1/customers?q=9848` or `GET /v1/customers?q=ravi`. Without `q` it returns the newest customers (50 by default).
 
 Query (all optional): `q` phone or name (case-insensitive, partial), `filter` = `all` (default), `gold`, `credit_due`, `not_visited_30d` (last bill older than 30 days, or never), `sort` = `recent` (default, newest customer first), `name`, `points`, `due`, `limit` 1 to 100 (default 50), `offset` 0 or more. An unknown `filter` or `sort`, or a bad `limit` or `offset`, returns `400`.
 
@@ -566,7 +568,7 @@ Response `200` (same `id` sent again). It returns the saved bill, and `points_ba
 | `points_earned` | `floor(payable ÷ rupees per point)`. Customers only |
 | `points_balance` | the customer's balance after this bill. `null` for walk-ins and repeated sends |
 
-Stock: for each line, the sold quantity is taken off the stock item with the same name (spelling variants count: `Eggs`, `egg`, `anda`) at the bill's location, in the same unit when the unit is known. It never goes below 0, and a bill is never refused because of stock. A line that matches no stock item changes nothing. The same bill id sent twice reduces stock once. `POST /v1/bills` also accepts `Idempotency-Key`.
+Stock: for each line, the sold quantity is taken off the stock item with the same name (spelling variants count: `Eggs`, `egg`, `anda`; a name like `Broiler · Boneless` also tries `Broiler`; a small typo is tolerated) at the bill's location, in the same unit when the unit is known. The unit sent on the line wins (`kg`, `bird`→`birds`, `tray`→`trays`, `piece`→`pieces`); without one, the price item's unit is used. It never goes below 0, and a bill is never refused because of stock. A line that matches no stock item changes nothing. The same bill id sent twice reduces stock once. `POST /v1/bills` also accepts `Idempotency-Key`.
 
 `customer_name` (optional, 1 to 80 characters) names the customer only when this bill creates the customer or the customer has no name yet. It never replaces an existing name, and is ignored for a walk-in. Leave it out when the name is not asked.
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -425,27 +426,114 @@ func (h Handler) Wastage(w http.ResponseWriter, r *http.Request) {
 
 // ---------- used by billing ----------
 
-// RecordSale takes a sold quantity off the matching stock item (same name, and same unit when
-// the unit is known) and logs a 'sale' movement. No match means nothing happens. The quantity
-// never goes below 0 (the log records what was really taken), and a sale is never refused
-// because of stock. It is one statement.
-func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, name, unit string, qty float64) error {
-	norm := names.NormalizeName(name)
-	if norm == "" || !(qty > 0) {
+// SaleNames lists the normalised names a bill line can match, best first: the whole name, then
+// the part before " · " ("Broiler · Boneless" also tries "Broiler").
+func SaleNames(name string) []string {
+	out := []string{}
+	add := func(raw string) {
+		n := names.NormalizeName(raw)
+		if n == "" {
+			return
+		}
+		for _, o := range out {
+			if o == n {
+				return
+			}
+		}
+		out = append(out, n)
+	}
+	add(name)
+	if head, _, ok := strings.Cut(name, "·"); ok {
+		add(head)
+	}
+	return out
+}
+
+// saleRow is a stock row that a sale could be taken from.
+type saleRow struct {
+	ID       uuid.UUID
+	NameNorm string
+	Unit     string
+	Quantity float64
+}
+
+// pickSale chooses the stock row a sold line comes off. An empty unit means "any unit"; a known
+// unit must match. Exact (normalised) names win over near typos, the first candidate name wins over
+// the later ones, and among equal rows the one with the most stock is used.
+func pickSale(rows []saleRow, candidates []string, unit string) (saleRow, bool) {
+	for _, exact := range []bool{true, false} {
+		for _, cand := range candidates {
+			var best *saleRow
+			for i := range rows {
+				r := rows[i]
+				if unit != "" && r.Unit != unit {
+					continue
+				}
+				if exact && r.NameNorm != cand || !exact && (r.NameNorm == cand || !names.Near(r.NameNorm, cand)) {
+					continue
+				}
+				if best == nil || r.Quantity > best.Quantity {
+					best = &r
+				}
+			}
+			if best != nil {
+				return *best, true
+			}
+		}
+	}
+	return saleRow{}, false
+}
+
+// RecordSale takes a sold quantity off the stock item at the bill's location that matches the line
+// (spelling variants, plurals, "Broiler · Boneless" -> "Broiler", a small typo; same unit when the
+// unit is known) and logs a 'sale' movement. It runs in the caller's transaction. No match means
+// nothing happens. The quantity never goes below 0 (the log records what was really taken), and a
+// sale is never refused because of stock.
+func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, userID uuid.UUID, itemID *uuid.UUID, name, unit string, qty float64) error {
+	cands := SaleNames(name)
+	qty = math.Round(qty*1000) / 1000
+	if len(cands) == 0 || !(qty > 0) {
 		return nil
 	}
-	_, err := q.Exec(ctx, `
-		with t as (
-		    select id, quantity as old_qty from stock_items
-		    where shop_id = $1::uuid and location_id = $2::uuid and name_norm = $3::text
-		      and ($4::text = '' or unit = $4::text)
-		    order by quantity desc limit 1 for update),
-		u as (
-		    update stock_items s set quantity = greatest(s.quantity - $5::numeric, 0), updated_at = now()
-		    from t where s.id = t.id returning s.id, t.old_qty)
+	rows, err := q.Query(ctx, `
+		select id, name_norm, unit, quantity::float8 from stock_items
+		where shop_id = $1 and location_id = $2 order by name_norm, unit for update`, shopID, locationID)
+	if err != nil {
+		return err
+	}
+	var all []saleRow
+	for rows.Next() {
+		var r saleRow
+		if err := rows.Scan(&r.ID, &r.NameNorm, &r.Unit, &r.Quantity); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	hit, ok := pickSale(all, cands, unit)
+	if !ok {
+		log.Printf("sale stock: bill=%s item=%v name=%q unit=%q location=%s -> no match", billID, itemID, cands[0], unit, locationID)
+		return nil
+	}
+	taken := math.Min(hit.Quantity, qty)
+	if _, err := q.Exec(ctx, `
+		update stock_items set quantity = greatest(quantity - $2::numeric, 0), updated_at = now() where id = $1::uuid`,
+		hit.ID, qty); err != nil {
+		return err
+	}
+	log.Printf("sale stock: bill=%s item=%v name=%q unit=%q location=%s -> stock=%s old=%v new=%v",
+		billID, itemID, cands[0], unit, locationID, hit.ID, hit.Quantity, math.Max(hit.Quantity-qty, 0))
+	if taken <= 0 {
+		return nil // nothing was left to take
+	}
+	_, err = q.Exec(ctx, `
 		insert into stock_movements (shop_id, location_id, stock_item_id, kind, quantity, source, ref_id, created_by)
-		select $1::uuid, $2::uuid, u.id, 'sale', 0 - least(u.old_qty, $5::numeric), 'bill', $6::uuid, $7::uuid
-		from u where u.old_qty > 0`,
-		shopID, locationID, norm, unit, math.Round(qty*1000)/1000, billID, userID)
+		values ($1, $2, $3, 'sale', $4::numeric, 'bill', $5, $6)`,
+		shopID, locationID, hit.ID, -taken, billID, userID)
 	return err
 }
