@@ -103,7 +103,7 @@ func (h Handler) Preview(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.DB.Query(ctx, `
 		select s.id, s.name, s.unit, s.quantity::float8
 		from stock_items s
-		where s.shop_id = $1 and s.location_id = $2
+		where s.shop_id = $1 and s.active and s.location_id = $2
 		  and (s.quantity > 0 or exists (select 1 from stock_movements mv
 		        where mv.stock_item_id = s.id and mv.kind = 'sale' and mv.created_at >= $3 and mv.created_at < $4))
 		order by exists (select 1 from stock_movements mv
@@ -273,7 +273,7 @@ func (h Handler) Close(w http.ResponseWriter, r *http.Request) {
 		}
 		rows, err := tx.Query(ctx, `
 			select id, name, unit, quantity::float8 from stock_items
-			where id = any($1::uuid[]) and shop_id = $2 and location_id = $3
+			where id = any($1::uuid[]) and shop_id = $2 and location_id = $3 and active
 			order by name for update`, ids, m.ShopID, in.LocationID)
 		if err != nil {
 			httpx.Fail(w, err)

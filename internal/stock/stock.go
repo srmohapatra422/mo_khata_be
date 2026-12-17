@@ -81,7 +81,7 @@ func load(ctx context.Context, q db.Querier, shopID uuid.UUID, locs, ids []strin
 		left join lateral (
 		    select m.created_at, m.quantity, m.rate from stock_movements m
 		    where m.stock_item_id = s.id and m.kind = 'in' order by m.id desc limit 1) li on true
-		where s.shop_id = $1
+		where s.shop_id = $1 and s.active
 		  and ($2::uuid[] is null or s.location_id = any($2::uuid[]))
 		  and ($3::uuid[] is null or s.id = any($3::uuid[]))
 		order by s.name_norm, s.unit
@@ -215,7 +215,11 @@ func AddItems(ctx context.Context, q db.Querier, shopID, locationID, userID uuid
 			insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
 			values ($1, $2, $3, $4, $5, $6)
 			on conflict (shop_id, location_id, name_norm, unit)
-			do update set quantity = stock_items.quantity + excluded.quantity, updated_at = now()
+			do update set
+			  quantity = case when stock_items.active then stock_items.quantity + excluded.quantity else excluded.quantity end,
+			  reorder_level = case when stock_items.active then stock_items.reorder_level else null end,
+			  name = case when stock_items.active then stock_items.name else excluded.name end,
+			  active = true, deleted_at = null, updated_at = now()
 			returning id`,
 			shopID, locationID, it.Name, names.NormalizeName(it.Name), it.Unit, it.Quantity).Scan(&id); err != nil {
 			return err
@@ -264,7 +268,11 @@ func (h Handler) In(w http.ResponseWriter, r *http.Request) {
 			insert into stock_items (shop_id, location_id, name, name_norm, unit, quantity)
 			values ($1, $2, $3, $4, $5, $6)
 			on conflict (shop_id, location_id, name_norm, unit)
-			do update set quantity = stock_items.quantity + excluded.quantity, updated_at = now()
+			do update set
+			  quantity = case when stock_items.active then stock_items.quantity + excluded.quantity else excluded.quantity end,
+			  reorder_level = case when stock_items.active then stock_items.reorder_level else null end,
+			  name = case when stock_items.active then stock_items.name else excluded.name end,
+			  active = true, deleted_at = null, updated_at = now()
 			returning id`,
 			m.ShopID, in.LocationID, it.Name, names.NormalizeName(it.Name), it.Unit, it.Quantity).Scan(&id); err != nil {
 			httpx.Fail(w, err)
@@ -321,7 +329,7 @@ func (h Handler) PatchReorder(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	m := auth.MemberOf(ctx)
-	tag, err := h.DB.Exec(ctx, `update stock_items set reorder_level = $3, updated_at = now() where id = $1 and shop_id = $2`,
+	tag, err := h.DB.Exec(ctx, `update stock_items set reorder_level = $3, updated_at = now() where id = $1 and shop_id = $2 and active`,
 		id, m.ShopID, level)
 	if err != nil {
 		httpx.Fail(w, err)
@@ -378,7 +386,7 @@ func (h Handler) Wastage(w http.ResponseWriter, r *http.Request) {
 
 	var loc uuid.UUID
 	var qty float64
-	err = tx.QueryRow(ctx, `select location_id, quantity::float8 from stock_items where id = $1 and shop_id = $2 for update`,
+	err = tx.QueryRow(ctx, `select location_id, quantity::float8 from stock_items where id = $1 and shop_id = $2 and active for update`,
 		id, m.ShopID).Scan(&loc, &qty)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.Error(w, http.StatusNotFound, "stock item not found")
@@ -497,7 +505,7 @@ func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, u
 	}
 	rows, err := q.Query(ctx, `
 		select id, name_norm, unit, quantity::float8 from stock_items
-		where shop_id = $1 and location_id = $2 order by name_norm, unit for update`, shopID, locationID)
+		where shop_id = $1 and location_id = $2 and active order by name_norm, unit for update`, shopID, locationID)
 	if err != nil {
 		return err
 	}
@@ -536,4 +544,96 @@ func RecordSale(ctx context.Context, q db.Querier, shopID, locationID, billID, u
 		values ($1, $2, $3, 'sale', $4::numeric, 'bill', nullif($5::text, ''), $6, $7)`,
 		shopID, locationID, hit.ID, -taken, note, billID, userID)
 	return err
+}
+
+// ---------- remove ----------
+
+// DELETE /v1/stock/{id}?unlink=true (owner, farm manager: farm location only)
+// Soft delete: the row is hidden and kept, because stock history, bills and close-day records point at it.
+func (h Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Error(w, http.StatusNotFound, "stock item not found")
+		return
+	}
+	unlink := r.URL.Query().Get("unlink") == "true"
+	ctx := r.Context()
+	m := auth.MemberOf(ctx)
+	tx, err := h.DB.Begin(ctx)
+	if err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var loc uuid.UUID
+	var name, norm, unit string
+	err = tx.QueryRow(ctx, `select location_id, name, name_norm, unit from stock_items where id = $1 and shop_id = $2 and active for update`,
+		id, m.ShopID).Scan(&loc, &name, &norm, &unit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.Error(w, http.StatusNotFound, "stock item not found")
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+	if _, err := access.Locations(ctx, tx, m, &loc); err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+
+	// Price items link to stock by name and unit (shop-wide). Another active row with the same
+	// name and unit at a different location keeps those links working.
+	var others bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from stock_items where shop_id = $1 and id <> $2 and active and name_norm = $3 and unit = $4)`,
+		m.ShopID, id, norm, unit).Scan(&others); err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+	if !others {
+		rows, err := tx.Query(ctx, `select id, name, stock_name from items where shop_id = $1 and active and stock_unit = $2 order by name`, m.ShopID, unit)
+		if err != nil {
+			httpx.Fail(w, err)
+			return
+		}
+		var ids []string
+		var used []string
+		for rows.Next() {
+			var iid uuid.UUID
+			var iname, sname string
+			if err := rows.Scan(&iid, &iname, &sname); err != nil {
+				rows.Close()
+				httpx.Fail(w, err)
+				return
+			}
+			if names.NormalizeName(sname) == norm {
+				ids, used = append(ids, iid.String()), append(used, iname)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			httpx.Fail(w, err)
+			return
+		}
+		if len(ids) > 0 {
+			if !unlink {
+				httpx.Error(w, http.StatusConflict, "this stock is used by: "+strings.Join(used, ", ")+". Remove the link first")
+				return
+			}
+			if _, err := tx.Exec(ctx, `update items set stock_name = null, stock_unit = null, yield_percent = 100, units_per_stock_unit = 1 where id = any($1::uuid[])`, ids); err != nil {
+				httpx.Fail(w, err)
+				return
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `update stock_items set active = false, deleted_at = now(), updated_at = now() where id = $1`, id); err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		httpx.Fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -147,7 +147,7 @@ func (h Handler) Match(w http.ResponseWriter, r *http.Request) {
 		}
 		rows, err = h.DB.Query(ctx, `
 			select id, name, unit from stock_items
-			where shop_id = $1 and ($2::uuid[] is null or location_id = any($2::uuid[]))
+			where shop_id = $1 and active and ($2::uuid[] is null or location_id = any($2::uuid[]))
 			order by name limit 1000`, m.ShopID, locs)
 	}
 	if err != nil {

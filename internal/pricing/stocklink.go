@@ -144,7 +144,7 @@ func resolveLink(ctx context.Context, q db.Querier, shopID uuid.UUID, in *linkIn
 		return out, nil
 	}
 	var name, unit string
-	err := q.QueryRow(ctx, `select name, unit from stock_items where id = $1 and shop_id = $2`, *in.StockItemID, shopID).Scan(&name, &unit)
+	err := q.QueryRow(ctx, `select name, unit from stock_items where id = $1 and shop_id = $2 and active`, *in.StockItemID, shopID).Scan(&name, &unit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, httpx.BadRequest("stock_link: unknown stock item")
 	}

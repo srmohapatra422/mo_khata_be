@@ -230,7 +230,7 @@ func (h Handler) Get(w http.ResponseWriter, r *http.Request) {
 	if err = h.DB.QueryRow(ctx, `
 		select count(*)::int, count(*) filter (where si.reorder_level is not null and si.quantity <= si.reorder_level)::int
 		from stock_items si join locations l on l.id = si.location_id
-		where si.shop_id = $1 and ($2::text <> 'farm_manager' or l.type = 'farm')`, m.ShopID, m.Role).
+		where si.shop_id = $1 and si.active and ($2::text <> 'farm_manager' or l.type = 'farm')`, m.ShopID, m.Role).
 		Scan(&out.Stock.Items, &out.Stock.Low); err != nil {
 		httpx.Fail(w, err)
 		return

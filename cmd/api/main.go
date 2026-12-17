@@ -181,6 +181,7 @@ func main() {
 			r.Get("/stock", stockH.List)
 			r.With(idemS.Middleware).Post("/stock/in", stockH.In)
 			r.With(auth.RequireRoles("owner", "farm_manager")).Post("/stock/{id}/wastage", stockH.Wastage)
+			r.With(auth.RequireRoles("owner", "farm_manager"), idemS.Middleware).Delete("/stock/{id}", stockH.Delete)
 			r.Get("/items/match", lookupH.Match)
 
 			// Owner-only settings.

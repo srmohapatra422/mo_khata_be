@@ -71,7 +71,7 @@ func load(ctx context.Context, q db.Querier, shopID uuid.UUID) (Response, error)
 	var ticked []string
 	err := q.QueryRow(ctx, `
 		select exists(select 1 from item_prices p join items i on i.id = p.item_id where i.shop_id = $1),
-		       exists(select 1 from stock_movements where shop_id = $1 and kind = 'in'),
+		       exists(select 1 from stock_movements mv join stock_items si on si.id = mv.stock_item_id where mv.shop_id = $1 and mv.kind = 'in' and si.active),
 		       exists(select 1 from bills where shop_id = $1),
 		       coalesce((select array_agg(step) from setup_steps where shop_id = $1 and done), '{}')`,
 		shopID).Scan(&d.Prices, &d.Stock, &d.Bill, &ticked)

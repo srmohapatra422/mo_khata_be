@@ -203,7 +203,7 @@ func (h Handler) lowStock(ctx context.Context, shopID uuid.UUID, locs []string, 
 	rows, err := h.DB.Query(ctx, `
 		select id, name, quantity::float8, unit, reorder_level::float8
 		from stock_items
-		where shop_id = $1 and reorder_level is not null and quantity <= reorder_level
+		where shop_id = $1 and active and reorder_level is not null and quantity <= reorder_level
 		  and ($2::uuid[] is null or location_id = any($2::uuid[]))
 		order by case when reorder_level = 0 then 0 else quantity / reorder_level end, name
 		limit 10`, shopID, locs)

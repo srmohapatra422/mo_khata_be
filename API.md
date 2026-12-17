@@ -58,6 +58,7 @@ Every "today", "this week", "this month" and "yesterday" in this API uses the **
 | Stock: read, add stock | yes | yes | yes, farm location only |
 | Stock: wastage | yes | no | yes, farm location only |
 | Stock: reorder level | yes | no | no |
+| Stock: remove an item | yes | no | yes, farm location only |
 | Bills (save, history), points OTP, customers (read) | yes | yes | yes (bill history: farm location only) |
 | Edit a customer, record credit payments | yes | yes | no |
 | Customer `is_business` flag | yes | no | no |
@@ -104,6 +105,7 @@ Access: **public** no token, **token** Bearer token, **any** token + `X-Shop-ID`
 | `GET /v1/stock`, `POST /v1/stock/in` | any (farm manager: farm only) | stock list, add stock | 11 |
 | `POST /v1/stock/{id}/wastage` | owner, farm manager | record wastage | 11 |
 | `PATCH /v1/stock/{id}` | owner | reorder level | 11 |
+| `DELETE /v1/stock/{id}` | owner, farm manager (farm only) | remove a stock item (`?unlink=true` also clears price links) | 11 |
 | `GET /v1/dashboard` | any | home screen numbers | 12 |
 | `GET /v1/setup`, `PATCH /v1/setup/steps/{id}` | any / owner | setup checklist | 13 |
 | `POST /v1/expenses`, `GET /v1/expenses` | any (farm manager: farm only) | expenses | 14 |
@@ -718,6 +720,20 @@ Buy **whole chicken in kg**, then sell it whole, with skin, or skinless. Keep **
 { "category_name": "eggs", "name": "Brown egg", "unit": "piece", "price": 7,
   "stock_link": { "stock_item_id": "<Egg stock id>", "units_per_stock_unit": 30 } }
 ```
+Default when `units_per_stock_unit` is left out:
+
+| Item unit | Stock unit | Default |
+|---|---|---|
+| kg, bird, tray or piece | the same kind (kg, birds, trays, pieces) | `1` |
+| piece | trays | `30` |
+| tray | pieces | `1/30` (stored as `0.033333`) |
+
+Response for the example above (`stock_link` is `null` when the item is not linked):
+```json
+{ "id": "…", "name": "Brown egg", "unit": "piece",
+  "stock_link": { "name": "Egg", "unit": "trays", "yield_percent": 100, "units_per_stock_unit": 30 } }
+```
+
 `Brown egg` per tray with `units_per_stock_unit` 1 (or left out) works the same way. `yield_percent` and `units_per_stock_unit` can be used together. Errors: `400` `units_per_stock_unit must be more than 0`, `unit piece does not fit the stock unit kg`. Changing an item's unit while it has a link returns `400` (send `stock_link` again). Existing links keep `units_per_stock_unit` 1.
 
 How a sale uses it: for a bill line with an `item_id` that is linked, the server takes `qty ÷ (yield_percent ÷ 100) ÷ units_per_stock_unit` off the linked stock at the bill's location. Example: stock 10 trays `Egg`, selling 15 pieces `Brown egg` (30 per tray) takes 0.5 tray, leaving 9.5. Example: stock 30 kg `Chicken (whole)`. Selling 2 kg whole takes 2 kg, 3 kg with skin (75%) takes 4 kg, 1.3 kg skinless (65%) takes 2 kg, so 22 kg is left. The stock history entry says, for example, `sold 1.3 Skinless chicken at 65% yield`. The line name is not used for stock when the item is linked. Items without a link work as before (matched by name).
@@ -839,6 +855,23 @@ Request `{ "reorder_level": 5 }`. Send `null` to clear it. Response `200` is the
 
 Request `{ "quantity": 0.3, "note": "trim" }`. Response `200` is the stock item with the lower quantity.
 Errors: `400` `quantity must be more than 0`, `403`, `404`, `409` `wastage is more than the stock available`.
+
+### `DELETE /v1/stock/{id}` — owner, farm manager (farm location only)
+
+Removes a stock item from the app. It is a soft delete: the row is hidden and kept, because stock history, bills and close-day records point at it. Supports `Idempotency-Key`.
+
+Optional query: `?unlink=true` clears the `stock_link` of every price item linked to this stock, then removes it, in one call.
+
+Response `204` with no body.
+
+After removal the item is gone from `GET /v1/stock`, `GET /v1/items/match?scope=stock`, the dashboard `low_stock` list, the profile stock counts, voice matching, close-day and the setup "stock" step. A bill line never reduces a removed item. Its stock history stays.
+
+Adding stock again with the same name and unit (`POST /v1/stock/in`) brings the item back with **only the new quantity** (the old quantity and reorder level are not kept).
+
+Errors
+- `404` `stock item not found` (another shop's id, or already removed, so a second delete without an `Idempotency-Key` returns `404`).
+- `403` the role is not allowed, or a farm manager removing stock at a shop location.
+- `409` `this stock is used by: Skinless chicken, With skin. Remove the link first` when active price items are linked to it (section 9). Remove the links with `PATCH /v1/prices/items/{id}` (`"stock_link": null`), or call again with `?unlink=true`. If the same name and unit is also stocked at another location, the links stay valid and the delete goes through.
 
 ---
 

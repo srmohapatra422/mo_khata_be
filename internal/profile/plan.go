@@ -119,7 +119,7 @@ var dataSets = []struct{ file, sql string }{
 	{"bill_lines.csv", `select l.bill_id::text, l.name, l.qty::text, l.unit, l.rate::text, l.amount::text
 	               from bill_lines l join bills b on b.id = l.bill_id where b.shop_id = $1 order by b.created_at`},
 	{"customers.csv", `select id::text, phone, name, whatsapp_opt_in::text, created_at::text from customers where shop_id = $1 order by created_at`},
-	{"stock.csv", `select id::text, location_id::text, name, unit, quantity::text, reorder_level::text from stock_items where shop_id = $1 order by name`},
+	{"stock.csv", `select id::text, location_id::text, name, unit, quantity::text, reorder_level::text from stock_items where shop_id = $1 and active order by name`},
 	{"prices.csv", `select i.name as item, i.category, i.unit, p.day::text, p.price::text
 	               from item_prices p join items i on i.id = p.item_id where i.shop_id = $1 order by p.day, i.name`},
 }

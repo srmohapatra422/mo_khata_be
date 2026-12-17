@@ -101,7 +101,7 @@ func (h Handler) catalog(r *http.Request, mode string) ([]CatalogItem, error) {
 		}
 		srows, err := h.DB.Query(ctx, `
 			select name, unit from stock_items
-			where shop_id = $1 and ($2::uuid[] is null or location_id = any($2::uuid[]))
+			where shop_id = $1 and active and ($2::uuid[] is null or location_id = any($2::uuid[]))
 			order by name limit 1000`, m.ShopID, locs)
 		if err != nil {
 			return nil, err
